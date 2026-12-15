@@ -412,6 +412,19 @@ def create_server(host: str, port: int) -> ThreadingHTTPServer:
             if parsed.path == "/health":
                 self._send_json({"ok": True})
                 return
+            if parsed.path == "/api/bot-status":
+                qs = urllib.parse.parse_qs(parsed.query)
+                token = (qs.get("token") or [""])[0]
+                expected = (os.environ.get("BARK_KEY") or "").strip()
+                if not expected or token != expected:
+                    self._send_json({"error": "unauthorized"}, HTTPStatus.UNAUTHORIZED)
+                    return
+                try:
+                    import kkgun3_eth_bot
+                    self._send_json(kkgun3_eth_bot.get_bot_status())
+                except Exception as exc:
+                    self._send_json({"error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
+                return
             if parsed.path in ("/", "/radar.html"):
                 body = html_path.read_bytes()
                 self.send_response(HTTPStatus.OK)
@@ -565,6 +578,11 @@ def main() -> int:
     args = parser.parse_args()
     multi_liq.AGGREGATOR.start()
     start_btc_bark_monitor()
+    try:
+        import kkgun3_eth_bot
+        kkgun3_eth_bot.start_background_bot()
+    except Exception as exc:
+        print(f"[Kkgun3Bot] init error: {exc}", flush=True)
     server = create_server(args.host, args.port)
     print(f"OKX Live Radar running at http://{args.host}:{args.port}", flush=True)
     server.serve_forever()
