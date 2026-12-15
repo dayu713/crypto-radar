@@ -1,0 +1,16 @@
+services:
+  - type: web
+    name: crypto-sr-liq-radar
+    runtime: docker
+    region: singapore
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: PORT
+        value: "8766"
+      - key: BARK_KEY
+        sync: false
+      - key: BARK_GROUP
+        value: "BTC雷达"
+      - key: BARK_MIN_WEIGHT
+        value: "2.5"

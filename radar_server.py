@@ -1,0 +1,570 @@
+#!/usr/bin/env python3
+"""Real-time OKX S/R & Liquidation Radar Dashboard Server (100% read-only public API)."""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import os
+import threading
+import time
+import urllib.parse
+import urllib.request
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+import multi_liq
+
+BASE_DIR = Path(__file__).resolve().parent
+ALLOWED_INSTS = ("BTC-USDT-SWAP", "BTC-USD-SWAP", "ETH-USDT-SWAP", "SOL-USDT-SWAP")
+ALLOWED_BARS = ("5m", "15m", "1H", "4H")
+
+# Simple in-memory TTL cache to avoid hammering OKX REST
+_CACHE_LOCK = threading.Lock()
+_CACHE: dict[str, tuple[float, Any]] = {}
+
+
+def fetch_okx(path: str, ttl: float = 3.0) -> dict[str, Any]:
+    now = time.time()
+    with _CACHE_LOCK:
+        hit = _CACHE.get(path)
+        if hit and (now - hit[0]) < ttl:
+            return hit[1]
+    url = f"https://www.okx.com{path}"
+    req = urllib.request.Request(url, headers={"User-Agent": "okx-radar/1.0"})
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    if data.get("code") != "0":
+        raise RuntimeError(f"OKX API error on {path}: {data}")
+    with _CACHE_LOCK:
+        _CACHE[path] = (now, data)
+    return data
+
+
+def inst_to_uly(inst_id: str) -> str:
+    parts = inst_id.split("-")
+    return f"{parts[0]}-{parts[1]}" if len(parts) >= 2 else "BTC-USDT"
+
+
+def calc_ema(vals: list[float], n: int) -> list[float]:
+    if not vals:
+        return []
+    k = 2.0 / (n + 1.0)
+    out = [vals[0]]
+    for v in vals[1:]:
+        out.append(v * k + out[-1] * (1.0 - k))
+    return out
+
+
+def calc_rsi(vals: list[float], n: int = 14) -> float:
+    if len(vals) <= n:
+        return 50.0
+    gains = [max(vals[i] - vals[i - 1], 0.0) for i in range(1, len(vals))]
+    losses = [max(vals[i - 1] - vals[i], 0.0) for i in range(1, len(vals))]
+    ag = sum(gains[:n]) / n
+    al = sum(losses[:n]) / n
+    for i in range(n, len(gains)):
+        ag = (ag * (n - 1) + gains[i]) / n
+        al = (al * (n - 1) + losses[i]) / n
+    return 100.0 if al == 0 else round(100.0 - 100.0 / (1.0 + ag / al), 1)
+
+
+def calc_atr(bars: list[dict[str, float]], n: int = 14) -> float:
+    if len(bars) <= n:
+        return 0.0
+    trs = []
+    for i in range(1, len(bars)):
+        h, l, pc = bars[i]["h"], bars[i]["l"], bars[i - 1]["c"]
+        trs.append(max(h - l, abs(h - pc), abs(l - pc)))
+    a = sum(trs[:n]) / n
+    for tr in trs[n:]:
+        a = (a * (n - 1) + tr) / n
+    return a
+
+
+def parse_candles(raw_rows: list[list[str]]) -> list[dict[str, float]]:
+    # OKX returns newest first; reverse to ascending chronological order
+    out = []
+    for r in reversed(raw_rows):
+        out.append(
+            {
+                "ts": int(r[0]),
+                "o": float(r[1]),
+                "h": float(r[2]),
+                "l": float(r[3]),
+                "c": float(r[4]),
+                "v": float(r[5]),
+            }
+        )
+    return out
+
+
+def find_pivots(bars: list[dict[str, float]], left: int = 3, right: int = 3) -> tuple[list[float], list[float]]:
+    highs, lows = [], []
+    n = len(bars)
+    for i in range(left, n - right):
+        h = bars[i]["h"]
+        l = bars[i]["l"]
+        if all(h >= bars[j]["h"] for j in range(i - left, i + right + 1) if j != i):
+            highs.append(h)
+        if all(l <= bars[j]["l"] for j in range(i - left, i + right + 1) if j != i):
+            lows.append(l)
+    return highs, lows
+
+
+def cluster_levels(candidates: list[dict[str, Any]], last_px: float, merge_pct: float = 0.0025) -> list[dict[str, Any]]:
+    """Merge nearby S/R levels within merge_pct and keep highest strength + combined labels."""
+    if not candidates:
+        return []
+    candidates = sorted(candidates, key=lambda x: x["price"])
+    clusters: list[list[dict[str, Any]]] = []
+    for item in candidates:
+        if not clusters:
+            clusters.append([item])
+            continue
+        prev_px = sum(x["price"] * x["weight"] for x in clusters[-1]) / sum(x["weight"] for x in clusters[-1])
+        if abs(item["price"] - prev_px) / max(last_px, 1e-9) <= merge_pct:
+            clusters[-1].append(item)
+        else:
+            clusters.append([item])
+
+    merged = []
+    for grp in clusters:
+        tot_w = sum(x["weight"] for x in grp)
+        px = sum(x["price"] * x["weight"] for x in grp) / tot_w
+        # Deduplicate labels preserving order
+        seen: set[str] = set()
+        labels: list[str] = []
+        for x in sorted(grp, key=lambda k: -k["weight"]):
+            if x["label"] not in seen:
+                seen.add(x["label"])
+                labels.append(x["label"])
+        kind = "resistance" if px >= last_px else "support"
+        dist_pts = px - last_px
+        dist_pct = dist_pts / last_px * 100.0 if last_px > 0 else 0.0
+        strength = "strong" if tot_w >= 4.0 else ("medium" if tot_w >= 2.0 else "minor")
+        merged.append(
+            {
+                "price": round(px, 2 if last_px >= 100 else 4),
+                "kind": kind,
+                "strength": strength,
+                "weight": round(tot_w, 1),
+                "labels": labels[:3],
+                "dist_pts": round(dist_pts, 2 if last_px >= 100 else 4),
+                "dist_pct": round(dist_pct, 2),
+            }
+        )
+    return merged
+
+
+def eval_three_bar_break(bars: list[dict[str, float]], level_px: float, direction: str, last_px: float) -> dict[str, Any]:
+    """Check how many consecutive recently-closed bars (up to 3) stay cleanly separated from level_px
+    without even wicks touching it.
+    direction='down': bar['h'] < level_px and last_px < level_px (confirmed breakdown below level)
+    direction='up':   bar['l'] > level_px and last_px > level_px (confirmed breakout above level)
+    """
+    closed = bars[:-1] if len(bars) >= 4 else bars
+    tail3 = closed[-3:]
+    count = 0
+    for b in reversed(tail3):
+        clean = (b["h"] < level_px) if direction == "down" else (b["l"] > level_px)
+        if clean:
+            count += 1
+        else:
+            break
+    still_beyond = (last_px < level_px) if direction == "down" else (last_px > level_px)
+    if not still_beyond:
+        count = 0
+    return {
+        "count": count,
+        "confirmed": count >= 3 and still_beyond,
+        "level": level_px,
+    }
+
+
+def build_snapshot(inst_id: str, bar: str) -> dict[str, Any]:
+    if inst_id not in ALLOWED_INSTS:
+        inst_id = "BTC-USDT-SWAP"
+    if bar not in ALLOWED_BARS:
+        bar = "15m"
+    uly = inst_to_uly(inst_id)
+
+    tk = fetch_okx(f"/api/v5/market/ticker?instId={inst_id}", ttl=2.0)["data"][0]
+    last_px = float(tk["last"])
+    open24 = float(tk["open24h"])
+    chg24 = (last_px - open24) / open24 * 100.0 if open24 > 0 else 0.0
+
+    fr_data = fetch_okx(f"/api/v5/public/funding-rate?instId={inst_id}", ttl=30.0)["data"][0]
+    oi_data = fetch_okx(f"/api/v5/public/open-interest?instType=SWAP&uly={uly}", ttl=20.0)["data"][0]
+
+    # Active chart candles + 1H and 4H for multi-timeframe S/R & trend
+    raw_chart = fetch_okx(f"/api/v5/market/candles?instId={inst_id}&bar={bar}&limit=120", ttl=4.0)["data"]
+    chart_bars = parse_candles(raw_chart)
+    chart_closes = [b["c"] for b in chart_bars]
+    chart_ema20 = calc_ema(chart_closes, 20)
+    chart_ema50 = calc_ema(chart_closes, 50)
+    for idx, b in enumerate(chart_bars):
+        b["ema20"] = round(chart_ema20[idx], 2 if last_px >= 100 else 4)
+        b["ema50"] = round(chart_ema50[idx], 2 if last_px >= 100 else 4)
+
+    bars_1h = chart_bars if bar == "1H" else parse_candles(
+        fetch_okx(f"/api/v5/market/candles?instId={inst_id}&bar=1H&limit=100", ttl=12.0)["data"]
+    )
+    bars_4h = chart_bars if bar == "4H" else parse_candles(
+        fetch_okx(f"/api/v5/market/candles?instId={inst_id}&bar=4H&limit=100", ttl=30.0)["data"]
+    )
+    bars_1d = parse_candles(
+        fetch_okx(f"/api/v5/market/candles?instId={inst_id}&bar=1D&limit=45", ttl=120.0)["data"]
+    )
+
+    c1h = [b["c"] for b in bars_1h]
+    c4h = [b["c"] for b in bars_4h]
+    e20_1h, e50_1h = calc_ema(c1h, 20)[-1], calc_ema(c1h, 50)[-1]
+    e20_4h, e50_4h = calc_ema(c4h, 20)[-1], calc_ema(c4h, 50)[-1]
+    rsi_chart = calc_rsi(chart_closes, 14)
+    rsi_1h = calc_rsi(c1h, 14)
+    rsi_4h = calc_rsi(c4h, 14)
+    atr_1h = calc_atr(bars_1h, 14)
+    atr_chart = calc_atr(chart_bars, 14)
+
+    # Gather multi-timeframe S/R candidates (including 7D / 14D / 30D major levels)
+    candidates: list[dict[str, Any]] = [
+        {"price": float(tk["high24h"]), "weight": 2.5, "label": "24H高点"},
+        {"price": float(tk["low24h"]), "weight": 2.5, "label": "24H低点"},
+        {"price": e20_1h, "weight": 2.0, "label": "1H EMA20"},
+        {"price": e50_1h, "weight": 2.5, "label": "1H EMA50"},
+        {"price": e20_4h, "weight": 3.5, "label": "4H EMA20"},
+        {"price": e50_4h, "weight": 4.0, "label": "4H EMA50"},
+        {"price": max(b["h"] for b in bars_1h[-60:]), "weight": 3.5, "label": "60H箱体上沿"},
+        {"price": min(b["l"] for b in bars_1h[-60:]), "weight": 3.5, "label": "60H箱体下沿"},
+        {"price": max(b["h"] for b in bars_4h[-20:]), "weight": 3.5, "label": "4H前高(3D)"},
+        {"price": min(b["l"] for b in bars_4h[-20:]), "weight": 3.5, "label": "4H前低(3D)"},
+        {"price": max(b["h"] for b in bars_4h[-42:]), "weight": 4.5, "label": "7D强阻力"},
+        {"price": min(b["l"] for b in bars_4h[-42:]), "weight": 4.5, "label": "7D强支撑"},
+        {"price": max(b["h"] for b in bars_4h[-84:]), "weight": 5.0, "label": "14D大阻力"},
+        {"price": min(b["l"] for b in bars_4h[-84:]), "weight": 5.0, "label": "14D大支撑"},
+    ]
+    if bars_1d:
+        candidates.append({"price": max(b["h"] for b in bars_1d[-30:]), "weight": 5.5, "label": "30D日线高点"})
+        candidates.append({"price": min(b["l"] for b in bars_1d[-30:]), "weight": 5.5, "label": "30D日线低点"})
+        p_hi_1d, p_lo_1d = find_pivots(bars_1d, 2, 2)
+        for p in p_hi_1d[-3:]:
+            candidates.append({"price": p, "weight": 4.2, "label": "日线波段高点"})
+        for p in p_lo_1d[-3:]:
+            candidates.append({"price": p, "weight": 4.2, "label": "日线波段低点"})
+
+    p_hi_1h, p_lo_1h = find_pivots(bars_1h[-72:], 3, 3)
+    for p in p_hi_1h[-4:]:
+        candidates.append({"price": p, "weight": 1.8, "label": "1H波段高点"})
+    for p in p_lo_1h[-4:]:
+        candidates.append({"price": p, "weight": 1.8, "label": "1H波段低点"})
+
+    if bar in ("5m", "15m"):
+        p_hi_c, p_lo_c = find_pivots(chart_bars[-60:], 3, 3)
+        for p in p_hi_c[-3:]:
+            candidates.append({"price": p, "weight": 1.2, "label": f"{bar}短线高点"})
+        for p in p_lo_c[-3:]:
+            candidates.append({"price": p, "weight": 1.2, "label": f"{bar}短线低点"})
+
+    all_levels = cluster_levels(candidates, last_px, merge_pct=0.0025)
+    resistances = sorted([x for x in all_levels if x["kind"] == "resistance"], key=lambda x: x["price"])[:12]
+    supports = sorted([x for x in all_levels if x["kind"] == "support"], key=lambda x: -x["price"])[:12]
+
+    # 3-bar clean separation confirmation (3x1m / 3x5m / 3x15m)
+    bars_1m = parse_candles(fetch_okx(f"/api/v5/market/candles?instId={inst_id}&bar=1m&limit=10", ttl=4.0)["data"])
+    bars_5m = chart_bars[-10:] if bar == "5m" else parse_candles(
+        fetch_okx(f"/api/v5/market/candles?instId={inst_id}&bar=5m&limit=10", ttl=8.0)["data"]
+    )
+    bars_15m = chart_bars[-10:] if bar == "15m" else parse_candles(
+        fetch_okx(f"/api/v5/market/candles?instId={inst_id}&bar=15m&limit=10", ttl=12.0)["data"]
+    )
+    near_res = resistances[0] if resistances else None
+    near_sup = supports[0] if supports else None
+    three_bar = {
+        "ref_res": {"price": near_res["price"], "label": near_res["labels"][0]} if near_res else None,
+        "ref_sup": {"price": near_sup["price"], "label": near_sup["labels"][0]} if near_sup else None,
+        "frames": {},
+    }
+    for tf_name, tf_bars in (("1m", bars_1m), ("5m", bars_5m), ("15m", bars_15m)):
+        down_res = eval_three_bar_break(tf_bars, near_res["price"], "down", last_px) if near_res else {"count": 0, "confirmed": False, "level": None}
+        up_sup = eval_three_bar_break(tf_bars, near_sup["price"], "up", last_px) if near_sup else {"count": 0, "confirmed": False, "level": None}
+        three_bar["frames"][tf_name] = {"below_res": down_res, "above_sup": up_sup}
+
+    # Trend bias & rhythm card
+    score = 0
+    if last_px > e20_4h:
+        score += 1
+    else:
+        score -= 1
+    if last_px > e50_4h:
+        score += 1
+    else:
+        score -= 1
+    if last_px > e20_1h:
+        score += 1
+    else:
+        score -= 1
+    if last_px > e50_1h:
+        score += 1
+    else:
+        score -= 1
+
+    if score >= 3:
+        bias = "偏多顺势"
+        bias_code = "bull"
+        action_hint = "主仓顺势等回踩支撑企稳做多；逆势小空仅在强压位快进快出"
+        flip_px = round(min(e50_1h, e20_4h), 2 if last_px >= 100 else 4)
+    elif score <= -3:
+        bias = "偏空顺势"
+        bias_code = "bear"
+        action_hint = "主仓顺势等反弹遇阻做空；逆势小多仅在强支撑位摸底快平"
+        flip_px = round(max(e50_1h, e20_4h), 2 if last_px >= 100 else 4)
+    else:
+        bias = "箱体震荡"
+        bias_code = "range"
+        action_hint = "1:1小仓双向高抛低吸，等放量突破强压或跌破强撑再切大仓"
+        flip_px = round(e50_1h, 2 if last_px >= 100 else 4)
+
+    # Liquidation stream (5-exchange aggregated: BN + OKX + BYB + GATE + HTX)
+    liq_raw = fetch_okx(
+        f"/api/v5/public/liquidation-orders?instType=SWAP&uly={uly}&state=filled&limit=100", ttl=8.0
+    ).get("data", [])
+    details = liq_raw[0].get("details", []) if liq_raw else []
+    is_usd_swap = inst_id.endswith("-USD-SWAP")
+    ct_mult = 100.0 if is_usd_swap else (0.01 if inst_id.startswith("BTC") else (0.1 if inst_id.startswith("ETH") else 1.0))
+    coin = inst_id.split("-")[0].upper()
+
+    okx_rows = []
+    for d in details:
+        ts_ms = int(d["ts"])
+        px_l = float(d["bkPx"])
+        sz_l = float(d["sz"])
+        usd = sz_l * ct_mult if is_usd_swap else sz_l * ct_mult * px_l
+        side = d.get("posSide", "")
+        if side in ("long", "short"):
+            okx_rows.append({"ts_ms": ts_ms, "side": side, "price": px_l, "usd": usd})
+    multi_liq.AGGREGATOR.ingest_okx(coin, okx_rows)
+    liq_summary = multi_liq.AGGREGATOR.get_summary(coin)
+
+    return {
+        "updated_at": dt.datetime.now().strftime("%H:%M:%S"),
+        "instId": inst_id,
+        "bar": bar,
+        "ticker": {
+            "last": last_px,
+            "chg24_pct": round(chg24, 2),
+            "high24h": float(tk["high24h"]),
+            "low24h": float(tk["low24h"]),
+            "volCcy24h": round(float(tk["volCcy24h"]), 0),
+            "funding_pct": round(float(fr_data["fundingRate"]) * 100.0, 4),
+            "oi_ccy": round(float(oi_data["oiCcy"]), 0),
+        },
+        "rhythm": {
+            "bias": bias,
+            "bias_code": bias_code,
+            "action_hint": action_hint,
+            "flip_px": flip_px,
+            "rsi_chart": rsi_chart,
+            "rsi_1h": rsi_1h,
+            "rsi_4h": rsi_4h,
+            "atr_1h": round(atr_1h, 2 if last_px >= 100 else 4),
+            "atr_1h_pct": round(atr_1h / last_px * 100.0, 2) if last_px else 0.0,
+            "atr_chart": round(atr_chart, 2 if last_px >= 100 else 4),
+            "e20_1h": round(e20_1h, 2 if last_px >= 100 else 4),
+            "e50_1h": round(e50_1h, 2 if last_px >= 100 else 4),
+            "e20_4h": round(e20_4h, 2 if last_px >= 100 else 4),
+            "e50_4h": round(e50_4h, 2 if last_px >= 100 else 4),
+        },
+        "resistances": resistances,
+        "supports": supports,
+        "three_bar": three_bar,
+        "candles": chart_bars[-90:],
+        "liquidations": liq_summary,
+    }
+
+
+def create_server(host: str, port: int) -> ThreadingHTTPServer:
+    html_path = BASE_DIR / "radar.html"
+
+    class Handler(BaseHTTPRequestHandler):
+        def _send_json(self, obj: dict[str, Any], status: int = HTTPStatus.OK) -> None:
+            payload = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def do_GET(self) -> None:  # noqa: N802
+            parsed = urllib.parse.urlparse(self.path)
+            if parsed.path == "/health":
+                self._send_json({"ok": True})
+                return
+            if parsed.path in ("/", "/radar.html"):
+                body = html_path.read_bytes()
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if parsed.path == "/api/radar":
+                qs = urllib.parse.parse_qs(parsed.query)
+                inst_id = (qs.get("instId") or ["BTC-USDT-SWAP"])[0]
+                bar = (qs.get("bar") or ["15m"])[0]
+                try:
+                    self._send_json(build_snapshot(inst_id, bar))
+                except Exception as exc:
+                    self._send_json({"error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
+                return
+            self._send_json({"error": "not_found"}, HTTPStatus.NOT_FOUND)
+
+    return ThreadingHTTPServer((host, port), Handler)
+
+
+BARK_CONFIG_PATH = BASE_DIR / "bark_config.json"
+
+
+def send_bark(bark_key: str, title: str, body: str, group: str = "BTC雷达", ttl: int = 600) -> bool:
+    t_enc = urllib.parse.quote(title, safe="")
+    b_enc = urllib.parse.quote(body, safe="")
+    g_enc = urllib.parse.quote(group, safe="")
+    url = f"https://api.day.app/{bark_key}/{t_enc}/{b_enc}?group={g_enc}&ttl={int(ttl)}"
+    req = urllib.request.Request(url, headers={"User-Agent": "okx-radar/1.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return resp.status == 200
+    except Exception as exc:
+        print(f"[Bark] send failed: {exc}", flush=True)
+        return False
+
+
+def detect_fresh_3x5m_signals(
+    snap: dict[str, Any],
+    bars_5m: list[dict[str, float]],
+    min_weight: float = 2.5,
+) -> list[dict[str, Any]]:
+    """Return fresh 3*5min clean-separation signals (bar -4 touched/crossed, bars -3..-1 cleanly separated)."""
+    closed = bars_5m[:-1] if len(bars_5m) >= 5 else bars_5m
+    if len(closed) < 4:
+        return []
+    prev4 = closed[-4]
+    tail3 = closed[-3:]
+    bar_ts = int(closed[-1]["ts"])
+    last_px = float(snap["ticker"]["last"])
+
+    found: list[dict[str, Any]] = []
+    for lv in snap.get("resistances", []):
+        if float(lv.get("weight", 0)) < min_weight:
+            continue
+        px = float(lv["price"])
+        if prev4["h"] >= px and all(b["h"] < px for b in tail3) and last_px < px:
+            found.append({"direction": "down", "level": lv, "bar_ts": bar_ts, "last_px": last_px})
+
+    for lv in snap.get("supports", []):
+        if float(lv.get("weight", 0)) < min_weight:
+            continue
+        px = float(lv["price"])
+        if prev4["l"] <= px and all(b["l"] > px for b in tail3) and last_px > px:
+            found.append({"direction": "up", "level": lv, "bar_ts": bar_ts, "last_px": last_px})
+
+    # Keep only the strongest level per direction on this 5m bar to prevent duplicate spam
+    best_by_dir: dict[str, dict[str, Any]] = {}
+    for item in found:
+        d = item["direction"]
+        if d not in best_by_dir or item["level"]["weight"] > best_by_dir[d]["level"]["weight"]:
+            best_by_dir[d] = item
+    return list(best_by_dir.values())
+
+
+def start_btc_bark_monitor(config_path: Path = BARK_CONFIG_PATH) -> None:
+    cfg: dict[str, Any] = {}
+    if config_path.exists():
+        cfg = json.loads(config_path.read_text(encoding="utf-8"))
+    bark_key = (os.environ.get("BARK_KEY") or cfg.get("bark_key") or "").strip()
+    if not bark_key:
+        return
+    inst_id = os.environ.get("BARK_INST_ID") or cfg.get("inst_id", "BTC-USDT-SWAP")
+    if not inst_id.startswith("BTC-"):
+        return
+    group = os.environ.get("BARK_GROUP") or cfg.get("group", "BTC雷达")
+    ttl = int(os.environ.get("BARK_TTL") or cfg.get("ttl", 600))
+    min_weight = float(os.environ.get("BARK_MIN_WEIGHT") or cfg.get("min_weight", 2.5))
+    poll_seconds = float(cfg.get("poll_seconds", 20.0))
+    cooldown_seconds = float(cfg.get("cooldown_seconds", 1800.0))
+
+    sent_bar_keys: set[tuple[str, int]] = set()
+    zone_last_sent: dict[tuple[str, int], float] = {}
+
+    def _loop() -> None:
+        print(
+            f"[Bark] BTC 3x5m monitor active ({inst_id}, min_weight={min_weight}, poll={poll_seconds}s)",
+            flush=True,
+        )
+        while True:
+            try:
+                snap = build_snapshot(inst_id, "15m")
+                raw_5m = fetch_okx(f"/api/v5/market/candles?instId={inst_id}&bar=5m&limit=15", ttl=8.0)["data"]
+                bars_5m = parse_candles(raw_5m)
+                signals = detect_fresh_3x5m_signals(snap, bars_5m, min_weight=min_weight)
+                now = time.time()
+                for sig in signals:
+                    d = sig["direction"]
+                    lv = sig["level"]
+                    bar_ts = sig["bar_ts"]
+                    last_px = sig["last_px"]
+                    if (d, bar_ts) in sent_bar_keys:
+                        continue
+                    zone_bucket = int(round(lv["price"] / max(1.0, last_px * 0.0025)))
+                    last_t = zone_last_sent.get((d, zone_bucket), 0.0)
+                    if (now - last_t) < cooldown_seconds:
+                        continue
+                    labels = "/".join(lv.get("labels", [])[:2]) or "关键位"
+                    strength_cn = "强位" if lv.get("strength") == "strong" else "中位"
+                    if d == "down":
+                        title = "📉 BTC 3x5m 向下确认"
+                        body = (
+                            f"现价 {last_px:.1f} | 连续3根5m完全脱离 {lv['price']:.1f}"
+                            f"（{labels}·{strength_cn}）下方，注意空头趋势启动"
+                        )
+                    else:
+                        title = "📈 BTC 3x5m 向上确认"
+                        body = (
+                            f"现价 {last_px:.1f} | 连续3根5m完全脱离 {lv['price']:.1f}"
+                            f"（{labels}·{strength_cn}）上方，注意多头趋势启动"
+                        )
+                    if send_bark(bark_key, title, body, group=group, ttl=ttl):
+                        sent_bar_keys.add((d, bar_ts))
+                        zone_last_sent[(d, zone_bucket)] = now
+                        print(f"[Bark] Sent: {title} | {body}", flush=True)
+            except Exception as exc:
+                print(f"[Bark] monitor error: {exc}", flush=True)
+            time.sleep(poll_seconds)
+
+    t = threading.Thread(target=_loop, name="btc-bark-monitor", daemon=True)
+    t.start()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="OKX Real-time S/R & Liquidation Radar")
+    parser.add_argument("--host", default=os.environ.get("HOST", "0.0.0.0"))
+    parser.add_argument("--port", type=int, default=int(os.environ.get("PORT", "8766")))
+    args = parser.parse_args()
+    multi_liq.AGGREGATOR.start()
+    start_btc_bark_monitor()
+    server = create_server(args.host, args.port)
+    print(f"OKX Live Radar running at http://{args.host}:{args.port}", flush=True)
+    server.serve_forever()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

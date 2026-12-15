@@ -1,0 +1,854 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>OKX 实时支撑阻力 &amp; 爆仓流看盘雷达</title>
+<style>
+  :root {
+    --bg: #0b0e14;
+    --panel: #121722;
+    --panel-2: #171d2b;
+    --border: #232b3e;
+    --text: #e6ecf5;
+    --muted: #8a96ad;
+    --green: #16c784;
+    --green-soft: rgba(22, 199, 132, 0.14);
+    --red: #ea3943;
+    --red-soft: rgba(234, 57, 67, 0.14);
+    --amber: #f5b942;
+    --cyan: #38bdf8;
+    --accent: #6366f1;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Segoe UI", Roboto, sans-serif;
+    font-size: 13px;
+    line-height: 1.45;
+    min-height: 100vh;
+  }
+  .topbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 12px 18px;
+    background: var(--panel);
+    border-bottom: 1px solid var(--border);
+    position: sticky;
+    top: 0;
+    z-index: 20;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+  .dot-live {
+    width: 9px; height: 9px; border-radius: 50%;
+    background: var(--green);
+    box-shadow: 0 0 8px var(--green);
+    animation: pulse 1.8s infinite;
+  }
+  @keyframes pulse { 0%,100%{opacity:1;} 50%{opacity:.35;} }
+  select, button {
+    background: var(--panel-2);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 6px 10px;
+    font-size: 13px;
+    cursor: pointer;
+    outline: none;
+  }
+  button:hover, select:hover { border-color: #3a4663; }
+  .tf-group { display: flex; gap: 4px; }
+  .tf-btn.active {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #fff;
+    font-weight: 600;
+  }
+  .price-box {
+    display: flex;
+    align-items: baseline;
+    gap: 10px;
+  }
+  .price-main {
+    font-size: 24px;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+    letter-spacing: 0.3px;
+  }
+  .chg-pill {
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-weight: 600;
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+  }
+  .up { color: var(--green); }
+  .dn { color: var(--red); }
+  .bg-up { background: var(--green-soft); color: var(--green); }
+  .bg-dn { background: var(--red-soft); color: var(--red); }
+  .bg-range { background: rgba(245, 185, 66, 0.16); color: var(--amber); }
+
+  .metrics-strip {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 18px;
+    color: var(--muted);
+    font-size: 12px;
+  }
+  .metrics-strip b { color: var(--text); font-weight: 600; font-variant-numeric: tabular-nums; }
+
+  .layout {
+    display: grid;
+    grid-template-columns: 1fr 370px;
+    gap: 12px;
+    padding: 12px 16px 20px;
+    max-width: 1680px;
+    margin: 0 auto;
+  }
+  @media (max-width: 1024px) {
+    .layout { grid-template-columns: 1fr; }
+  }
+  @media (max-width: 640px) {
+    .topbar { padding: 10px 12px; gap: 8px; }
+    .brand { flex-wrap: wrap; gap: 8px; }
+    .price-main { font-size: 20px; }
+    .metrics-strip { gap: 10px; font-size: 11.5px; }
+    .layout { padding: 8px 10px 16px; }
+    .liq-cards { grid-template-columns: 1fr; gap: 6px; }
+    .chart-wrap { height: 300px; }
+  }
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    overflow: hidden;
+  }
+  .card-hd {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 10px 14px;
+    border-bottom: 1px solid var(--border);
+    font-weight: 600;
+    font-size: 13px;
+  }
+  .card-hd .sub { color: var(--muted); font-weight: 400; font-size: 12px; }
+  .left-col { display: flex; flex-direction: column; gap: 12px; }
+  .right-col { display: flex; flex-direction: column; gap: 12px; }
+
+  .chart-wrap {
+    position: relative;
+    width: 100%;
+    height: 460px;
+    background: #0d111a;
+  }
+  canvas { width: 100%; height: 100%; display: block; cursor: crosshair; }
+  .chart-legend {
+    position: absolute;
+    top: 10px; left: 12px;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px;
+    font-size: 11.5px;
+    background: rgba(11, 14, 20, 0.78);
+    padding: 4px 10px;
+    border-radius: 6px;
+    pointer-events: none;
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* Rhythm card */
+  .rhythm-body { padding: 12px 14px; display: flex; flex-direction: column; gap: 10px; }
+  .bias-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .bias-badge {
+    padding: 4px 10px; border-radius: 6px; font-weight: 700; font-size: 13px;
+  }
+  .hint-box {
+    background: var(--panel-2);
+    border-left: 3px solid var(--accent);
+    padding: 8px 10px;
+    border-radius: 6px;
+    color: #d6dfee;
+    font-size: 12.5px;
+  }
+  .mini-grid {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 8px;
+  }
+  .mini-stat {
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 6px 8px;
+  }
+  .mini-stat .k { color: var(--muted); font-size: 11px; }
+  .mini-stat .v { font-weight: 700; font-size: 13px; margin-top: 2px; font-variant-numeric: tabular-nums; }
+
+  /* 3-bar confirmation */
+  .tb-body { padding: 10px 12px; display: flex; flex-direction: column; gap: 7px; }
+  .tb-ref { display: flex; justify-content: space-between; font-size: 11.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .tb-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
+  .tb-cell {
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 7px 8px;
+    text-align: center;
+  }
+  .tb-cell .tf { font-weight: 700; font-size: 12px; color: var(--text); margin-bottom: 4px; }
+  .tb-pill {
+    display: block;
+    font-size: 11px;
+    padding: 2px 4px;
+    border-radius: 4px;
+    margin-top: 3px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+  }
+  .tb-wait { background: rgba(255,255,255,0.05); color: var(--muted); }
+  .tb-prog-dn { background: rgba(234,57,67,0.16); color: #ff8a90; }
+  .tb-ok-dn { background: rgba(234,57,67,0.32); color: #ff6b72; border: 1px solid rgba(234,57,67,0.7); }
+  .tb-prog-up { background: rgba(22,199,132,0.16); color: #6ee7b7; }
+  .tb-ok-up { background: rgba(22,199,132,0.32); color: #34d399; border: 1px solid rgba(22,199,132,0.7); }
+
+  /* S/R Ladder */
+  .ladder { padding: 8px 10px; display: flex; flex-direction: column; gap: 5px; max-height: 460px; overflow-y: auto; }
+  .sr-filter { display: flex; gap: 4px; }
+  .sr-filter button { padding: 2px 8px; font-size: 11.5px; }
+  .sr-filter button.active { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+  .lvl-row {
+    display: grid;
+    grid-template-columns: 90px 1fr 78px;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 8px;
+    border-radius: 6px;
+    background: var(--panel-2);
+    border: 1px solid transparent;
+    cursor: pointer;
+    transition: border-color .15s, background .15s;
+  }
+  .lvl-row:hover { border-color: #465475; background: #1c2436; }
+  .lvl-row.res { border-left: 3px solid var(--red); }
+  .lvl-row.sup { border-left: 3px solid var(--green); }
+  .lvl-row.strong { box-shadow: inset 0 0 0 1px rgba(255,255,255,0.06); }
+  .lvl-px { font-weight: 700; font-size: 13.5px; font-variant-numeric: tabular-nums; }
+  .lvl-tags { display: flex; flex-wrap: wrap; gap: 4px; }
+  .tag {
+    font-size: 10.5px;
+    padding: 1px 5px;
+    border-radius: 4px;
+    background: rgba(255,255,255,0.06);
+    color: #c2cde0;
+  }
+  .tag.strong-tag { background: rgba(245, 185, 66, 0.18); color: var(--amber); font-weight: 600; }
+  .lvl-dist { text-align: right; font-size: 11.5px; font-variant-numeric: tabular-nums; color: var(--muted); }
+  .now-divider {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 6px 10px;
+    border-radius: 6px;
+    background: rgba(99, 102, 241, 0.15);
+    border: 1px dashed var(--accent);
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* Liquidations */
+  .liq-body { padding: 12px 14px; display: flex; flex-direction: column; gap: 10px; }
+  .liq-status {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 5px 10px; border-radius: 6px; font-weight: 600; font-size: 12.5px;
+  }
+  .liq-cards {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 10px;
+  }
+  .liq-box {
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 8px 10px;
+  }
+  .liq-box .title { color: var(--muted); font-size: 11.5px; margin-bottom: 4px; }
+  .liq-nums { display: flex; justify-content: space-between; font-variant-numeric: tabular-nums; font-weight: 600; font-size: 12.5px; }
+  .bar-track {
+    height: 6px; border-radius: 99px; background: #263047; overflow: hidden; margin-top: 6px; display: flex;
+  }
+  .bar-long { background: var(--red); height: 100%; }
+  .bar-short { background: var(--green); height: 100%; }
+  .liq-table {
+    width: 100%; border-collapse: collapse; font-size: 12px; font-variant-numeric: tabular-nums;
+  }
+  .liq-table th { text-align: left; color: var(--muted); font-weight: 500; padding: 5px 6px; border-bottom: 1px solid var(--border); }
+  .liq-table td { padding: 4px 6px; border-bottom: 1px solid rgba(35,43,62,0.45); }
+  .liq-scroll { max-height: 215px; overflow-y: auto; }
+  .liq-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+  .feed-strip { display: inline-flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+  .feed-pill {
+    font-size: 10.5px; padding: 1px 6px; border-radius: 99px; font-weight: 600;
+    background: rgba(255,255,255,0.06); color: var(--muted); border: 1px solid transparent;
+  }
+  .feed-pill.on { color: #d6f5e8; background: rgba(22,199,132,0.16); border-color: rgba(22,199,132,0.45); }
+  .liq-filter { display: inline-flex; gap: 4px; align-items: center; }
+  .liq-filter button { padding: 2px 8px; font-size: 11px; }
+  .liq-filter button.active { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+  .ex-badge {
+    display: inline-block; font-size: 10px; font-weight: 700; padding: 1px 5px; border-radius: 4px;
+    letter-spacing: 0.3px;
+  }
+  .ex-BN { background: rgba(243,186,47,0.22); color: #f3ba2f; }
+  .ex-OKX { background: rgba(226,232,240,0.16); color: #e2e8f0; }
+  .ex-BYB { background: rgba(247,166,0,0.22); color: #fb923c; }
+  .ex-GATE { background: rgba(38,214,193,0.18); color: #2dd4bf; }
+  .ex-HTX { background: rgba(56,189,248,0.18); color: #38bdf8; }
+  .whale-row { background: rgba(245,185,66,0.09); }
+
+  .toast {
+    position: fixed; bottom: 18px; right: 18px;
+    background: #1f293d; color: #fff; border: 1px solid var(--accent);
+    padding: 8px 14px; border-radius: 8px; font-size: 12.5px;
+    opacity: 0; pointer-events: none; transition: opacity .2s;
+    z-index: 99;
+  }
+  .toast.show { opacity: 1; }
+</style>
+</head>
+<body>
+  <div class="topbar">
+    <div class="brand">
+      <div class="dot-live" id="liveDot"></div>
+      <select id="instSel">
+        <option value="BTC-USDT-SWAP">BTC-USDT 永续</option>
+        <option value="BTC-USD-SWAP">BTC-USD 币本位</option>
+        <option value="ETH-USDT-SWAP">ETH-USDT 永续</option>
+        <option value="SOL-USDT-SWAP">SOL-USDT 永续</option>
+      </select>
+      <div class="tf-group" id="tfGroup">
+        <button class="tf-btn" data-bar="5m">5m</button>
+        <button class="tf-btn active" data-bar="15m">15m</button>
+        <button class="tf-btn" data-bar="1H">1H</button>
+        <button class="tf-btn" data-bar="4H">4H</button>
+      </div>
+      <div class="price-box">
+        <span class="price-main" id="lastPx">--</span>
+        <span class="chg-pill" id="chg24">--</span>
+      </div>
+    </div>
+    <div class="metrics-strip">
+      <span>24H高 <b id="hi24">--</b></span>
+      <span>24H低 <b id="lo24">--</b></span>
+      <span>资金费率 <b id="funding">--</b></span>
+      <span>持仓量OI <b id="oi">--</b></span>
+      <span>更新 <b id="updAt">--</b></span>
+      <button id="btnRefresh">立即刷新</button>
+    </div>
+  </div>
+
+  <div class="layout">
+    <div class="left-col">
+      <div class="card">
+        <div class="card-hd">
+          <span>实时 K 线 + 动态支撑阻力位 <span class="sub" id="chartTitle">(15m · 虚线为多周期关键位)</span></span>
+          <span class="sub">鼠标悬停查看精确价差 · 右侧点击价位可复制挂单</span>
+        </div>
+        <div class="chart-wrap">
+          <div class="chart-legend" id="legend">加载中...</div>
+          <canvas id="chartCanvas"></canvas>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-hd">
+          <span>全网实时爆仓流雷达 <span class="feed-strip" id="feedStrip"></span></span>
+          <span class="liq-status bg-range" id="liqStatus">检测中...</span>
+        </div>
+        <div class="liq-body">
+          <div class="liq-cards">
+            <div class="liq-box">
+              <div class="title">近 5 分钟爆仓 (多爆红 / 空爆绿)</div>
+              <div class="liq-nums"><span class="dn" id="m5L">--</span><span class="up" id="m5S">--</span></div>
+              <div class="bar-track"><div class="bar-long" id="m5BL" style="width:50%"></div><div class="bar-short" id="m5BS" style="width:50%"></div></div>
+            </div>
+            <div class="liq-box">
+              <div class="title">近 15 分钟爆仓</div>
+              <div class="liq-nums"><span class="dn" id="m15L">--</span><span class="up" id="m15S">--</span></div>
+              <div class="bar-track"><div class="bar-long" id="m15BL" style="width:50%"></div><div class="bar-short" id="m15BS" style="width:50%"></div></div>
+            </div>
+            <div class="liq-box">
+              <div class="title">近 1 小时爆仓</div>
+              <div class="liq-nums"><span class="dn" id="h1L">--</span><span class="up" id="h1S">--</span></div>
+              <div class="bar-track"><div class="bar-long" id="h1BL" style="width:50%"></div><div class="bar-short" id="h1BS" style="width:50%"></div></div>
+            </div>
+          </div>
+          <div class="liq-toolbar">
+            <span style="font-size:11.5px;color:var(--muted);" id="whaleStat">1H 大额(≥$5万): -- · 最大单笔: --</span>
+            <div class="liq-filter" id="liqFilter">
+              <button data-min="0" class="active">全部明细</button>
+              <button data-min="10000">≥$1万</button>
+              <button data-min="50000">仅大额 ≥$5万</button>
+            </div>
+          </div>
+          <div class="liq-scroll">
+            <table class="liq-table">
+              <thead><tr><th>时间</th><th>交易所</th><th>爆仓方向</th><th>强平价格</th><th>金额 (USD)</th></tr></thead>
+              <tbody id="liqTbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="right-col">
+      <div class="card">
+        <div class="card-hd">
+          <span>当前盘面节奏判定</span>
+          <span class="sub">4H + 1H 共振结构</span>
+        </div>
+        <div class="rhythm-body">
+          <div class="bias-row">
+            <span class="bias-badge" id="biasBadge">--</span>
+            <span style="color:var(--muted);font-size:12px;">多空切换线: <b id="flipPx" style="color:var(--amber);cursor:pointer;" title="点击复制">--</b></span>
+          </div>
+          <div class="hint-box" id="actionHint">正在加载实时行情结构...</div>
+          <div class="mini-grid">
+            <div class="mini-stat"><div class="k">4H RSI(14)</div><div class="v" id="rsi4h">--</div></div>
+            <div class="mini-stat"><div class="k">1H RSI(14)</div><div class="v" id="rsi1h">--</div></div>
+            <div class="mini-stat"><div class="k">1H ATR 波动</div><div class="v" id="atr1h">--</div></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-hd">
+          <span>3 根 K 线真破位确认灯</span>
+          <span class="sub">连 3 根不碰线 = 确认</span>
+        </div>
+        <div class="tb-body">
+          <div class="tb-ref">
+            <span>上方最近线: <b class="dn" id="tbRefRes">--</b></span>
+            <span>下方最近线: <b class="up" id="tbRefSup">--</b></span>
+          </div>
+          <div class="tb-grid" id="tbGrid"></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-hd">
+          <span>动态阻力 / 支撑价位梯队</span>
+          <div class="sr-filter" id="srFilter">
+            <button data-mode="strong" class="active">仅强位</button>
+            <button data-mode="all">全部(可滚)</button>
+          </div>
+        </div>
+        <div class="ladder" id="srLadder"></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast" id="toast">已复制价格</div>
+
+<script>
+let curInst = "BTC-USDT-SWAP";
+let curBar = "15m";
+let srMode = "strong";
+let liqMinUsd = 0;
+let lastData = null;
+let hoverIdx = -1;
+let hoverY = -1;
+
+const $ = (id) => document.getElementById(id);
+const fmtPx = (v) => v == null ? "--" : (v >= 100 ? Number(v).toLocaleString("en-US", {minimumFractionDigits: 1, maximumFractionDigits: 1}) : Number(v).toFixed(4));
+const fmtUsd = (v) => {
+  if (v >= 1e6) return "$" + (v / 1e6).toFixed(2) + "M";
+  if (v >= 1e3) return "$" + (v / 1e3).toFixed(1) + "K";
+  return "$" + Math.round(v);
+};
+
+function showToast(msg) {
+  const t = $("toast");
+  t.textContent = msg;
+  t.classList.add("show");
+  setTimeout(() => t.classList.remove("show"), 1600);
+}
+function copyPrice(px) {
+  navigator.clipboard?.writeText(String(px)).then(() => showToast("已复制价格: " + px)).catch(() => showToast("价格: " + px));
+}
+
+async function fetchRadar() {
+  try {
+    const resp = await fetch(`/api/radar?instId=${encodeURIComponent(curInst)}&bar=${encodeURIComponent(curBar)}`);
+    const data = await resp.json();
+    if (data.error) throw new Error(data.error);
+    lastData = data;
+    renderAll(data);
+  } catch (e) {
+    console.error(e);
+    $("actionHint").textContent = "拉取行情失败，将在 5 秒后重试: " + e.message;
+  }
+}
+
+function renderAll(d) {
+  const tk = d.ticker;
+  const rh = d.rhythm;
+  $("lastPx").textContent = fmtPx(tk.last);
+  $("lastPx").className = "price-main " + (tk.chg24_pct >= 0 ? "up" : "dn");
+  $("chg24").textContent = (tk.chg24_pct >= 0 ? "+" : "") + tk.chg24_pct.toFixed(2) + "%";
+  $("chg24").className = "chg-pill " + (tk.chg24_pct >= 0 ? "bg-up" : "bg-dn");
+  $("hi24").textContent = fmtPx(tk.high24h);
+  $("lo24").textContent = fmtPx(tk.low24h);
+  $("funding").textContent = (tk.funding_pct >= 0 ? "+" : "") + tk.funding_pct.toFixed(4) + "%";
+  $("oi").textContent = Number(tk.oi_ccy).toLocaleString("en-US");
+  $("updAt").textContent = d.updated_at;
+  $("chartTitle").textContent = `(${d.bar} · 虚线为多周期关键支撑/阻力)`;
+
+  // Rhythm
+  const bBadge = $("biasBadge");
+  bBadge.textContent = rh.bias;
+  bBadge.className = "bias-badge " + (rh.bias_code === "bull" ? "bg-up" : rh.bias_code === "bear" ? "bg-dn" : "bg-range");
+  $("flipPx").textContent = fmtPx(rh.flip_px);
+  $("flipPx").onclick = () => copyPrice(rh.flip_px);
+  $("actionHint").textContent = rh.action_hint;
+  $("rsi4h").textContent = rh.rsi_4h;
+  $("rsi1h").textContent = rh.rsi_1h;
+  $("atr1h").textContent = `${rh.atr_1h} (${rh.atr_1h_pct}%)`;
+
+  // 3-bar confirmation lamps
+  const threeBar = d.three_bar;
+  if (threeBar) {
+    $("tbRefRes").textContent = threeBar.ref_res ? `${fmtPx(threeBar.ref_res.price)} (${threeBar.ref_res.label})` : "--";
+    $("tbRefSup").textContent = threeBar.ref_sup ? `${fmtPx(threeBar.ref_sup.price)} (${threeBar.ref_sup.label})` : "--";
+    const grid = $("tbGrid");
+    grid.innerHTML = "";
+    const meta = [
+      ["1m", "3×1m 逃命"],
+      ["5m", "3×5m 日内"],
+      ["15m", "3×15m 趋势"],
+    ];
+    meta.forEach(([tf, label]) => {
+      const f = threeBar.frames?.[tf];
+      if (!f) return;
+      const dn = f.below_res;
+      const up = f.above_sup;
+      const dnCls = dn.confirmed ? "tb-ok-dn" : (dn.count > 0 ? "tb-prog-dn" : "tb-wait");
+      const upCls = up.confirmed ? "tb-ok-up" : (up.count > 0 ? "tb-prog-up" : "tb-wait");
+      const dnTxt = dn.confirmed ? "确认跌破 3/3" : `不碰压 ${dn.count}/3`;
+      const upTxt = up.confirmed ? "确认站稳 3/3" : `不碰撑 ${up.count}/3`;
+      const cell = document.createElement("div");
+      cell.className = "tb-cell";
+      cell.innerHTML = `
+        <div class="tf">${label}</div>
+        <span class="tb-pill ${dnCls}">${dnTxt}</span>
+        <span class="tb-pill ${upCls}">${upTxt}</span>
+      `;
+      grid.appendChild(cell);
+    });
+  }
+
+  // S/R Ladder (filtered by strong-only or all scrollable)
+  const ladder = $("srLadder");
+  ladder.innerHTML = "";
+  const filterFn = (arr) => srMode === "strong" ? arr.filter((x) => x.strength === "strong") : arr;
+  const resList = filterFn(d.resistances);
+  const supList = filterFn(d.supports);
+  const resTopDown = [...(resList.length ? resList : d.resistances.slice(0, 3))].sort((a, b) => b.price - a.price);
+  resTopDown.forEach((lv) => ladder.appendChild(makeLevelRow(lv, "res")));
+
+  const nowDiv = document.createElement("div");
+  nowDiv.className = "now-divider";
+  nowDiv.innerHTML = `<span>当前现价</span><span>${fmtPx(tk.last)}</span>`;
+  ladder.appendChild(nowDiv);
+
+  const supTopDown = [...(supList.length ? supList : d.supports.slice(0, 3))].sort((a, b) => b.price - a.price);
+  supTopDown.forEach((lv) => ladder.appendChild(makeLevelRow(lv, "sup")));
+
+  // Liquidations
+  const lq = d.liquidations;
+  const stEl = $("liqStatus");
+  stEl.textContent = lq.status;
+  stEl.className = "liq-status " + (
+    lq.code === "flush_long" ? "bg-dn" :
+    lq.code === "flush_short" ? "bg-up" :
+    lq.code.startsWith("exhaust") ? "bg-range" : "bg-up"
+  );
+  updateLiqBar("m5", lq.m5);
+  updateLiqBar("m15", lq.m15);
+  updateLiqBar("h1", lq.h1);
+
+  // Feed status pills
+  const fs = $("feedStrip");
+  if (fs && lq.feeds) {
+    fs.innerHTML = ["BN", "OKX", "BYB", "GATE", "HTX"].map((k) => {
+      const ok = lq.feeds[k] && lq.feeds[k].ok;
+      return `<span class="feed-pill ${ok ? "on" : ""}" title="${ok ? "已实时接入" : "连接中"}">${k}</span>`;
+    }).join("");
+  }
+  const wsEl = $("whaleStat");
+  if (wsEl) {
+    wsEl.innerHTML = `1H 大额(≥$5万): <b style="color:var(--amber)">${lq.whales_h1 || 0} 笔</b> · 最大单笔: <b style="color:var(--amber)">${fmtUsd(lq.max_single_h1 || 0)}</b>`;
+  }
+
+  const tb = $("liqTbody");
+  tb.innerHTML = "";
+  const filteredLiqs = (lq.recent || []).filter((r) => r.usd >= liqMinUsd);
+  if (!filteredLiqs.length) {
+    tb.innerHTML = `<tr><td colspan="5" style="color:var(--muted);text-align:center;padding:12px;">${liqMinUsd > 0 ? "近 1 小时暂无满足该金额阈值的大额爆仓" : "暂无最新强平记录"}</td></tr>`;
+  } else {
+    filteredLiqs.forEach((r) => {
+      const tr = document.createElement("tr");
+      const isLong = r.side === "long";
+      const isWhale = r.usd >= 50000;
+      const isMega = r.usd >= 200000;
+      if (isWhale) tr.className = "whale-row";
+      const ex = r.ex || "OKX";
+      const badge = isMega ? "🐳 " : (isWhale ? "🔥 " : "");
+      tr.innerHTML = `
+        <td style="color:var(--muted)">${r.time}</td>
+        <td><span class="ex-badge ex-${ex}">${ex}</span></td>
+        <td class="${isLong ? "dn" : "up"}" style="font-weight:600">${isLong ? "多单爆仓 (砸)" : "空单爆仓 (拉)"}</td>
+        <td>${fmtPx(r.price)}</td>
+        <td style="font-weight:${isWhale ? 700 : 400};color:${isWhale ? "var(--amber)" : "var(--text)"}">${badge}${fmtUsd(r.usd)}</td>
+      `;
+      tb.appendChild(tr);
+    });
+  }
+
+  drawChart();
+}
+
+function makeLevelRow(lv, cls) {
+  const row = document.createElement("div");
+  row.className = `lvl-row ${cls} ${lv.strength === "strong" ? "strong" : ""}`;
+  row.onclick = () => copyPrice(lv.price);
+  const strengthLabel = lv.strength === "strong" ? (cls === "res" ? "强压" : "强撑") : (cls === "res" ? "短压" : "短撑");
+  const tagsHtml = `<span class="tag ${lv.strength === "strong" ? "strong-tag" : ""}">${strengthLabel}</span>` +
+    lv.labels.map((lb) => `<span class="tag">${lb}</span>`).join("");
+  const sign = lv.dist_pts >= 0 ? "+" : "";
+  row.innerHTML = `
+    <div class="lvl-px ${cls === "res" ? "dn" : "up"}">${fmtPx(lv.price)}</div>
+    <div class="lvl-tags">${tagsHtml}</div>
+    <div class="lvl-dist"><div>${sign}${lv.dist_pts}</div><div>${sign}${lv.dist_pct}%</div></div>
+  `;
+  return row;
+}
+
+function updateLiqBar(prefix, obj) {
+  $(prefix + "L").textContent = "多 " + fmtUsd(obj.long);
+  $(prefix + "S").textContent = "空 " + fmtUsd(obj.short);
+  const tot = obj.long + obj.short;
+  const lp = tot > 0 ? (obj.long / tot * 100) : 50;
+  $(prefix + "BL").style.width = lp.toFixed(1) + "%";
+  $(prefix + "BS").style.width = (100 - lp).toFixed(1) + "%";
+}
+
+function drawChart() {
+  if (!lastData || !lastData.candles || !lastData.candles.length) return;
+  const canvas = $("chartCanvas");
+  const rect = canvas.parentElement.getBoundingClientRect();
+  const dpr = window.devicePixelRatio || 1;
+  canvas.width = Math.floor(rect.width * dpr);
+  canvas.height = Math.floor(rect.height * dpr);
+  const ctx = canvas.getContext("2d");
+  ctx.scale(dpr, dpr);
+
+  const W = rect.width, H = rect.height;
+  const padL = 12, padR = 76, padT = 26, padB = 26;
+  const plotW = W - padL - padR;
+  const plotH = H - padT - padB;
+  const bars = lastData.candles;
+  const lastPx = lastData.ticker.last;
+
+  // Include nearby S/R levels within 3.5% of visible candle range (respecting strong/all toggle)
+  let minP = Math.min(...bars.map((b) => b.l));
+  let maxP = Math.max(...bars.map((b) => b.h));
+  const resPool = srMode === "strong" ? lastData.resistances.filter((x) => x.strength === "strong") : lastData.resistances;
+  const supPool = srMode === "strong" ? lastData.supports.filter((x) => x.strength === "strong") : lastData.supports;
+  const srVisible = [...resPool.slice(0, 5), ...supPool.slice(0, 5)]
+    .filter((lv) => lv.price >= minP * 0.965 && lv.price <= maxP * 1.035);
+  srVisible.forEach((lv) => { minP = Math.min(minP, lv.price); maxP = Math.max(maxP, lv.price); });
+  const padP = (maxP - minP) * 0.08 || lastPx * 0.005;
+  minP -= padP; maxP += padP;
+
+  const yOf = (p) => padT + (maxP - p) / (maxP - minP) * plotH;
+  const xStep = plotW / bars.length;
+  const xOf = (i) => padL + (i + 0.5) * xStep;
+
+  ctx.clearRect(0, 0, W, H);
+
+  // Grid lines
+  ctx.strokeStyle = "rgba(35,43,62,0.55)";
+  ctx.lineWidth = 1;
+  ctx.font = "11px -apple-system, sans-serif";
+  ctx.fillStyle = "#7e8ba3";
+  for (let g = 0; g <= 5; g++) {
+    const py = padT + (plotH * g) / 5;
+    const pv = maxP - ((maxP - minP) * g) / 5;
+    ctx.beginPath(); ctx.moveTo(padL, py); ctx.lineTo(W - padR, py); ctx.stroke();
+    ctx.fillText(fmtPx(pv), W - padR + 6, py + 4);
+  }
+
+  // Dynamic S/R horizontal dashed lines
+  srVisible.forEach((lv) => {
+    const y = yOf(lv.price);
+    const isRes = lv.kind === "resistance";
+    ctx.save();
+    ctx.strokeStyle = isRes
+      ? (lv.strength === "strong" ? "rgba(234,57,67,0.88)" : "rgba(234,57,67,0.48)")
+      : (lv.strength === "strong" ? "rgba(22,199,132,0.88)" : "rgba(22,199,132,0.48)");
+    ctx.lineWidth = lv.strength === "strong" ? 1.5 : 1;
+    ctx.setLineDash([5, 4]);
+    ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(W - padR, y); ctx.stroke();
+    ctx.restore();
+
+    // Right price badge
+    ctx.fillStyle = isRes ? "rgba(234,57,67,0.85)" : "rgba(22,199,132,0.85)";
+    ctx.fillRect(W - padR + 2, y - 8, padR - 4, 16);
+    ctx.fillStyle = "#fff";
+    ctx.fillText(fmtPx(lv.price), W - padR + 6, y + 4);
+
+    // Inline small tag on left
+    ctx.fillStyle = isRes ? "rgba(234,57,67,0.9)" : "rgba(22,199,132,0.9)";
+    ctx.fillText(`${lv.labels[0] || ""}`, padL + 4, y - 3);
+  });
+
+  // EMA20 & EMA50 curves
+  const drawLine = (key, color) => {
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    bars.forEach((b, i) => {
+      const x = xOf(i), y = yOf(b[key]);
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+  };
+  drawLine("ema20", "#f5b942");
+  drawLine("ema50", "#38bdf8");
+
+  // Candlesticks
+  const bodyW = Math.max(2, xStep * 0.64);
+  bars.forEach((b, i) => {
+    const x = xOf(i);
+    const isUp = b.c >= b.o;
+    const col = isUp ? "#16c784" : "#ea3943";
+    ctx.strokeStyle = col;
+    ctx.fillStyle = col;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(x, yOf(b.h));
+    ctx.lineTo(x, yOf(b.l));
+    ctx.stroke();
+    const yO = yOf(b.o), yC = yOf(b.c);
+    const top = Math.min(yO, yC), bh = Math.max(1.5, Math.abs(yC - yO));
+    ctx.fillRect(x - bodyW / 2, top, bodyW, bh);
+  });
+
+  // Current price line
+  const yNow = yOf(lastPx);
+  ctx.save();
+  ctx.strokeStyle = "#6366f1";
+  ctx.lineWidth = 1;
+  ctx.setLineDash([2, 2]);
+  ctx.beginPath(); ctx.moveTo(padL, yNow); ctx.lineTo(W - padR, yNow); ctx.stroke();
+  ctx.restore();
+  ctx.fillStyle = "#6366f1";
+  ctx.fillRect(W - padR + 2, yNow - 9, padR - 4, 18);
+  ctx.fillStyle = "#fff";
+  ctx.fillText(fmtPx(lastPx), W - padR + 6, yNow + 4);
+
+  // X-axis time ticks
+  ctx.fillStyle = "#7e8ba3";
+  for (let i = 0; i < bars.length; i += Math.max(1, Math.floor(bars.length / 6))) {
+    const d = new Date(bars[i].ts);
+    const lbl = `${String(d.getHours()).padStart(2,"0")}:${String(d.getMinutes()).padStart(2,"0")}`;
+    ctx.fillText(lbl, xOf(i) - 14, H - 8);
+  }
+
+  // Hover crosshair & legend
+  const idx = hoverIdx >= 0 && hoverIdx < bars.length ? hoverIdx : bars.length - 1;
+  const hb = bars[idx];
+  const hd = new Date(hb.ts);
+  const tStr = `${hd.getMonth()+1}-${hd.getDate()} ${String(hd.getHours()).padStart(2,"0")}:${String(hd.getMinutes()).padStart(2,"0")}`;
+  $("legend").innerHTML = `
+    <span style="color:var(--muted)">${tStr}</span>
+    <span>O <b>${fmtPx(hb.o)}</b></span>
+    <span>H <b class="up">${fmtPx(hb.h)}</b></span>
+    <span>L <b class="dn">${fmtPx(hb.l)}</b></span>
+    <span>C <b>${fmtPx(hb.c)}</b></span>
+    <span style="color:var(--amber)">EMA20 ${fmtPx(hb.ema20)}</span>
+    <span style="color:var(--cyan)">EMA50 ${fmtPx(hb.ema50)}</span>
+  `;
+
+  if (hoverIdx >= 0 && hoverIdx < bars.length) {
+    const hx = xOf(hoverIdx);
+    ctx.save();
+    ctx.strokeStyle = "rgba(255,255,255,0.28)";
+    ctx.setLineDash([3, 3]);
+    ctx.beginPath(); ctx.moveTo(hx, padT); ctx.lineTo(hx, H - padB); ctx.stroke();
+    if (hoverY >= padT && hoverY <= H - padB) {
+      ctx.beginPath(); ctx.moveTo(padL, hoverY); ctx.lineTo(W - padR, hoverY); ctx.stroke();
+      const hp = maxP - ((hoverY - padT) / plotH) * (maxP - minP);
+      ctx.fillStyle = "#2c3650";
+      ctx.fillRect(W - padR + 2, hoverY - 8, padR - 4, 16);
+      ctx.fillStyle = "#fff";
+      ctx.fillText(fmtPx(hp), W - padR + 6, hoverY + 4);
+    }
+    ctx.restore();
+  }
+}
+
+$("chartCanvas").addEventListener("mousemove", (e) => {
+  if (!lastData || !lastData.candles) return;
+  const rect = e.target.getBoundingClientRect();
+  const x = e.clientX - rect.left;
+  hoverY = e.clientY - rect.top;
+  const padL = 12, padR = 76;
+  const plotW = rect.width - padL - padR;
+  const i = Math.floor(((x - padL) / plotW) * lastData.candles.length);
+  hoverIdx = (i >= 0 && i < lastData.candles.length) ? i : -1;
+  drawChart();
+});
+$("chartCanvas").addEventListener("mouseleave", () => { hoverIdx = -1; hoverY = -1; drawChart(); });
+window.addEventListener("resize", drawChart);
+
+$("instSel").addEventListener("change", (e) => { curInst = e.target.value; fetchRadar(); });
+$("tfGroup").addEventListener("click", (e) => {
+  const btn = e.target.closest(".tf-btn");
+  if (!btn) return;
+  document.querySelectorAll(".tf-btn").forEach((b) => b.classList.remove("active"));
+  btn.classList.add("active");
+  curBar = btn.dataset.bar;
+  fetchRadar();
+});
+$("btnRefresh").addEventListener("click", fetchRadar);
+$("srFilter").addEventListener("click", (e) => {
+  const btn = e.target.closest("button");
+  if (!btn) return;
+  document.querySelectorAll("#srFilter button").forEach((b) => b.classList.remove("active"));
+  btn.classList.add("active");
+  srMode = btn.dataset.mode;
+  if (lastData) renderAll(lastData);
+});
+$("liqFilter").addEventListener("click", (e) => {
+  const btn = e.target.closest("button");
+  if (!btn) return;
+  document.querySelectorAll("#liqFilter button").forEach((b) => b.classList.remove("active"));
+  btn.classList.add("active");
+  liqMinUsd = Number(btn.dataset.min || 0);
+  if (lastData) renderAll(lastData);
+});
+
+fetchRadar();
+setInterval(fetchRadar, 5000);
+</script>
+</body>
+</html>
