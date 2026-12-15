@@ -230,27 +230,32 @@ def build_snapshot(inst_id: str, bar: str) -> dict[str, Any]:
     atr_1h = calc_atr(bars_1h, 14)
     atr_chart = calc_atr(chart_bars, 14)
 
-    # Gather multi-timeframe S/R candidates (including 7D / 14D / 30D major levels)
+    # Gather multi-timeframe S/R candidates using CLOSED bars only (exclude current forming bar
+    # so live breakouts/breakdowns don't drag the S/R line along with the price!)
+    c_1h = bars_1h[:-1] if len(bars_1h) > 2 else bars_1h
+    c_4h = bars_4h[:-1] if len(bars_4h) > 2 else bars_4h
+    c_1d = bars_1d[:-1] if len(bars_1d) > 2 else bars_1d
+
     candidates: list[dict[str, Any]] = [
-        {"price": float(tk["high24h"]), "weight": 2.5, "label": "24H高点"},
-        {"price": float(tk["low24h"]), "weight": 2.5, "label": "24H低点"},
+        {"price": max(b["h"] for b in c_1h[-24:]), "weight": 2.5, "label": "24H前高"},
+        {"price": min(b["l"] for b in c_1h[-24:]), "weight": 2.5, "label": "24H前低"},
         {"price": e20_1h, "weight": 2.0, "label": "1H EMA20"},
         {"price": e50_1h, "weight": 2.5, "label": "1H EMA50"},
         {"price": e20_4h, "weight": 3.5, "label": "4H EMA20"},
         {"price": e50_4h, "weight": 4.0, "label": "4H EMA50"},
-        {"price": max(b["h"] for b in bars_1h[-60:]), "weight": 3.5, "label": "60H箱体上沿"},
-        {"price": min(b["l"] for b in bars_1h[-60:]), "weight": 3.5, "label": "60H箱体下沿"},
-        {"price": max(b["h"] for b in bars_4h[-20:]), "weight": 3.5, "label": "4H前高(3D)"},
-        {"price": min(b["l"] for b in bars_4h[-20:]), "weight": 3.5, "label": "4H前低(3D)"},
-        {"price": max(b["h"] for b in bars_4h[-42:]), "weight": 4.5, "label": "7D强阻力"},
-        {"price": min(b["l"] for b in bars_4h[-42:]), "weight": 4.5, "label": "7D强支撑"},
-        {"price": max(b["h"] for b in bars_4h[-84:]), "weight": 5.0, "label": "14D大阻力"},
-        {"price": min(b["l"] for b in bars_4h[-84:]), "weight": 5.0, "label": "14D大支撑"},
+        {"price": max(b["h"] for b in c_1h[-60:]), "weight": 3.5, "label": "60H箱体上沿"},
+        {"price": min(b["l"] for b in c_1h[-60:]), "weight": 3.5, "label": "60H箱体下沿"},
+        {"price": max(b["h"] for b in c_4h[-20:]), "weight": 3.5, "label": "4H前高(3D)"},
+        {"price": min(b["l"] for b in c_4h[-20:]), "weight": 3.5, "label": "4H前低(3D)"},
+        {"price": max(b["h"] for b in c_4h[-42:]), "weight": 4.5, "label": "7D强阻力"},
+        {"price": min(b["l"] for b in c_4h[-42:]), "weight": 4.5, "label": "7D强支撑"},
+        {"price": max(b["h"] for b in c_4h[-84:]), "weight": 5.0, "label": "14D大阻力"},
+        {"price": min(b["l"] for b in c_4h[-84:]), "weight": 5.0, "label": "14D大支撑"},
     ]
-    if bars_1d:
-        candidates.append({"price": max(b["h"] for b in bars_1d[-30:]), "weight": 5.5, "label": "30D日线高点"})
-        candidates.append({"price": min(b["l"] for b in bars_1d[-30:]), "weight": 5.5, "label": "30D日线低点"})
-        p_hi_1d, p_lo_1d = find_pivots(bars_1d, 2, 2)
+    if c_1d:
+        candidates.append({"price": max(b["h"] for b in c_1d[-30:]), "weight": 5.5, "label": "30D日线高点"})
+        candidates.append({"price": min(b["l"] for b in c_1d[-30:]), "weight": 5.5, "label": "30D日线低点"})
+        p_hi_1d, p_lo_1d = find_pivots(c_1d, 2, 2)
         for p in p_hi_1d[-3:]:
             candidates.append({"price": p, "weight": 4.2, "label": "日线波段高点"})
         for p in p_lo_1d[-3:]:
