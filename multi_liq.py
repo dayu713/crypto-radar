@@ -8,6 +8,7 @@ for WebSocket TLS tunnels (HTTP CONNECT) and REST polling.
 from __future__ import annotations
 
 import base64
+import concurrent.futures
 import datetime as dt
 import json
 import os
@@ -470,3 +471,131 @@ class MultiLiqAggregator:
 
 
 AGGREGATOR = MultiLiqAggregator()
+
+_WALL_CACHE_LOCK = threading.Lock()
+_WALL_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+
+_WALL_SPEC = {
+    "BTC": {"bn": "BTCUSDT", "okx": "BTC-USDT-SWAP", "okx_mult": 0.01, "byb": "BTCUSDT", "gate": "BTC_USDT", "gate_mult": 0.0001, "gate_iv": "10", "step": 25.0},
+    "ETH": {"bn": "ETHUSDT", "okx": "ETH-USDT-SWAP", "okx_mult": 0.1,  "byb": "ETHUSDT", "gate": "ETH_USDT", "gate_mult": 0.01,   "gate_iv": "1",  "step": 2.0},
+    "SOL": {"bn": "SOLUSDT", "okx": "SOL-USDT-SWAP", "okx_mult": 1.0,  "byb": "SOLUSDT", "gate": "SOL_USDT", "gate_mult": 1.0,    "gate_iv": "0.1","step": 0.2},
+}
+
+
+def _http_get_json(url: str, timeout: float = 6.0) -> Any:
+    req = urllib.request.Request(url, headers={"User-Agent": "okx-radar/1.0"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+def fetch_orderbook_walls(coin: str, last_px: float, ttl: float = 10.0) -> dict[str, Any]:
+    """Fetch & aggregate large limit-order walls across BN, OKX, BYB, and GATE."""
+    coin = coin.upper()
+    if coin not in _WALL_SPEC:
+        coin = "BTC"
+    now = time.time()
+    with _WALL_CACHE_LOCK:
+        hit = _WALL_CACHE.get(coin)
+        if hit and (now - hit[0]) < ttl:
+            return hit[1]
+
+    spec = _WALL_SPEC[coin]
+    step = spec["step"]
+    asks_b: dict[float, dict[str, Any]] = {}
+    bids_b: dict[float, dict[str, Any]] = {}
+    ex_ok = {"BN": False, "OKX": False, "BYB": False, "GATE": False}
+
+    def _add(book: dict[float, dict[str, Any]], px: float, usd: float, ex: str) -> None:
+        if usd <= 0 or px <= 0:
+            return
+        bk = round(px / step) * step
+        bk = round(bk, 2 if step >= 1 else 4)
+        entry = book.get(bk)
+        if entry is None:
+            entry = {"usd": 0.0, "ex": {}}
+            book[bk] = entry
+        entry["usd"] += usd
+        entry["ex"][ex] = entry["ex"].get(ex, 0.0) + usd
+
+    def _fetch_bn() -> tuple[str, list[tuple[float, float]], list[tuple[float, float]]]:
+        d = _http_get_json(f"https://fapi.binance.com/fapi/v1/depth?symbol={spec['bn']}&limit=1000")
+        a = [(float(p), float(p) * float(q)) for p, q in d.get("asks", [])]
+        b = [(float(p), float(p) * float(q)) for p, q in d.get("bids", [])]
+        return "BN", a, b
+
+    def _fetch_okx() -> tuple[str, list[tuple[float, float]], list[tuple[float, float]]]:
+        d = _http_get_json(f"https://www.okx.com/api/v5/market/books?instId={spec['okx']}&sz=400")
+        ob = (d.get("data") or [{}])[0]
+        m = spec["okx_mult"]
+        a = [(float(r[0]), float(r[0]) * float(r[1]) * m) for r in ob.get("asks", [])]
+        b = [(float(r[0]), float(r[0]) * float(r[1]) * m) for r in ob.get("bids", [])]
+        return "OKX", a, b
+
+    def _fetch_byb() -> tuple[str, list[tuple[float, float]], list[tuple[float, float]]]:
+        d = _http_get_json(f"https://api.bybit.com/v5/market/orderbook?category=linear&symbol={spec['byb']}&limit=200")
+        res = d.get("result") or {}
+        a = [(float(p), float(p) * float(q)) for p, q in res.get("a", [])]
+        b = [(float(p), float(p) * float(q)) for p, q in res.get("b", [])]
+        return "BYB", a, b
+
+    def _fetch_gate() -> tuple[str, list[tuple[float, float]], list[tuple[float, float]]]:
+        d = _http_get_json(
+            f"https://api.gateio.ws/api/v4/futures/usdt/order_book?contract={spec['gate']}&interval={spec['gate_iv']}&limit=100"
+        )
+        m = spec["gate_mult"]
+        a = [(float(r["p"]), float(r["p"]) * abs(float(r["s"])) * m) for r in d.get("asks", [])]
+        b = [(float(r["p"]), float(r["p"]) * abs(float(r["s"])) * m) for r in d.get("bids", [])]
+        return "GATE", a, b
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        futs = [pool.submit(fn) for fn in (_fetch_bn, _fetch_okx, _fetch_byb, _fetch_gate)]
+        for fut in concurrent.futures.as_completed(futs):
+            try:
+                ex, a_rows, b_rows = fut.result()
+                ex_ok[ex] = True
+                for px, usd in a_rows:
+                    _add(asks_b, px, usd, ex)
+                for px, usd in b_rows:
+                    _add(bids_b, px, usd, ex)
+            except Exception:
+                pass
+
+    ask_total = sum(v["usd"] for v in asks_b.values())
+    bid_total = sum(v["usd"] for v in bids_b.values())
+
+    # Filter to sensible side of current price and pick Top 6 biggest walls each side
+    ask_items = [(px, v) for px, v in asks_b.items() if px >= last_px * 0.9995]
+    bid_items = [(px, v) for px, v in bids_b.items() if px <= last_px * 1.0005]
+    top_asks = sorted(ask_items, key=lambda x: -x[1]["usd"])[:6]
+    top_bids = sorted(bid_items, key=lambda x: -x[1]["usd"])[:6]
+
+    max_wall = max(
+        [v["usd"] for _, v in top_asks] + [v["usd"] for _, v in top_bids] + [1.0]
+    )
+
+    def _fmt(items: list[tuple[float, dict[str, Any]]], desc_price: bool) -> list[dict[str, Any]]:
+        ordered = sorted(items, key=lambda x: -x[0] if desc_price else x[0])
+        out = []
+        for px, v in ordered:
+            dist_pct = (px - last_px) / last_px * 100.0 if last_px > 0 else 0.0
+            ex_sorted = sorted(v["ex"].items(), key=lambda kv: -kv[1])
+            out.append({
+                "price": px,
+                "usd": round(v["usd"]),
+                "dist_pct": round(dist_pct, 2),
+                "ratio": round(min(100.0, v["usd"] / max_wall * 100.0), 1),
+                "ex": {k: round(u) for k, u in ex_sorted},
+            })
+        return out
+
+    result = {
+        "step": step,
+        "ex_ok": ex_ok,
+        "ask_total": round(ask_total),
+        "bid_total": round(bid_total),
+        "asks": _fmt(top_asks, desc_price=True),
+        "bids": _fmt(top_bids, desc_price=True),
+    }
+    with _WALL_CACHE_LOCK:
+        _WALL_CACHE[coin] = (now, result)
+    return result

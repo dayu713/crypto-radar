@@ -313,6 +313,35 @@
   .ex-HTX { background: rgba(56,189,248,0.18); color: #38bdf8; }
   .whale-row { background: rgba(245,185,66,0.09); }
 
+  /* Order Book Walls */
+  .wall-body { padding: 10px 12px; display: flex; flex-direction: column; gap: 6px; }
+  .wall-summary { display: flex; justify-content: space-between; font-size: 11.5px; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .wall-row {
+    position: relative;
+    display: grid;
+    grid-template-columns: 78px 1fr 66px;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 8px;
+    border-radius: 6px;
+    background: var(--panel-2);
+    overflow: hidden;
+    cursor: pointer;
+    font-variant-numeric: tabular-nums;
+  }
+  .wall-row:hover { outline: 1px solid #465475; }
+  .wall-fill {
+    position: absolute; top: 0; bottom: 0; right: 0;
+    pointer-events: none; z-index: 0;
+  }
+  .wall-row.ask .wall-fill { background: rgba(234,57,67,0.18); }
+  .wall-row.bid .wall-fill { background: rgba(22,199,132,0.18); }
+  .wall-row > * { position: relative; z-index: 1; }
+  .wall-px { font-weight: 700; font-size: 13px; }
+  .wall-ex { display: flex; flex-wrap: wrap; gap: 3px; font-size: 10.5px; color: var(--muted); }
+  .wall-usd { text-align: right; font-weight: 700; font-size: 12.5px; }
+  .wall-div { text-align: center; font-size: 11px; color: var(--muted); padding: 2px 0; border-top: 1px dashed var(--border); border-bottom: 1px dashed var(--border); }
+
   .toast {
     position: fixed; bottom: 18px; right: 18px;
     background: #1f293d; color: #fff; border: 1px solid var(--accent);
@@ -451,6 +480,21 @@
           </div>
         </div>
         <div class="ladder" id="srLadder"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-hd">
+          <span>全网大额挂单墙 <span class="feed-strip" id="wallFeeds"></span></span>
+          <span class="sub">点击价位复制</span>
+        </div>
+        <div class="wall-body">
+          <div class="wall-summary">
+            <span class="up" id="wallBidTot">买墙 --</span>
+            <span class="dn" id="wallAskTot">卖墙 --</span>
+          </div>
+          <div class="bar-track" style="margin-top:0;"><div class="bar-short" id="wallBidBar" style="width:50%"></div><div class="bar-long" id="wallAskBar" style="width:50%"></div></div>
+          <div id="wallList" style="display:flex;flex-direction:column;gap:4px;margin-top:4px;"></div>
+        </div>
       </div>
     </div>
   </div>
@@ -620,6 +664,52 @@ function renderAll(d) {
       `;
       tb.appendChild(tr);
     });
+  }
+
+  // Order book walls
+  const wl = d.walls;
+  if (wl) {
+    const wf = $("wallFeeds");
+    if (wf && wl.ex_ok) {
+      wf.innerHTML = ["BN", "OKX", "BYB", "GATE"].map((k) => {
+        const ok = wl.ex_ok[k];
+        return `<span class="feed-pill ${ok ? "on" : ""}">${k}</span>`;
+      }).join("");
+    }
+    $("wallBidTot").textContent = "买墙 " + fmtUsd(wl.bid_total || 0);
+    $("wallAskTot").textContent = "卖墙 " + fmtUsd(wl.ask_total || 0);
+    const wTot = (wl.bid_total || 0) + (wl.ask_total || 0);
+    const bp = wTot > 0 ? (wl.bid_total / wTot * 100) : 50;
+    $("wallBidBar").style.width = bp.toFixed(1) + "%";
+    $("wallAskBar").style.width = (100 - bp).toFixed(1) + "%";
+
+    const wList = $("wallList");
+    wList.innerHTML = "";
+    const mkWallRow = (item, cls) => {
+      const row = document.createElement("div");
+      row.className = `wall-row ${cls}`;
+      row.onclick = () => copyPrice(item.price);
+      const exHtml = Object.entries(item.ex || {}).slice(0, 3).map(([ex, u]) =>
+        `<span class="ex-badge ex-${ex}">${ex} ${fmtUsd(u)}</span>`
+      ).join("");
+      const sign = item.dist_pct >= 0 ? "+" : "";
+      row.innerHTML = `
+        <div class="wall-fill" style="width:${item.ratio}%"></div>
+        <div class="wall-px ${cls === "ask" ? "dn" : "up"}">${fmtPx(item.price)}</div>
+        <div class="wall-ex">${exHtml}</div>
+        <div class="wall-usd" style="color:${item.usd >= 5e6 ? "var(--amber)" : "var(--text)"}">
+          <div>${fmtUsd(item.usd)}</div>
+          <div style="font-size:10.5px;font-weight:400;color:var(--muted)">${sign}${item.dist_pct}%</div>
+        </div>
+      `;
+      return row;
+    };
+    (wl.asks || []).forEach((it) => wList.appendChild(mkWallRow(it, "ask")));
+    const wDiv = document.createElement("div");
+    wDiv.className = "wall-div";
+    wDiv.textContent = `── 现价 ${fmtPx(tk.last)}（聚合步长 ${wl.step}） ──`;
+    wList.appendChild(wDiv);
+    (wl.bids || []).forEach((it) => wList.appendChild(mkWallRow(it, "bid")));
   }
 
   drawChart();
@@ -815,6 +905,52 @@ $("chartCanvas").addEventListener("mousemove", (e) => {
   const plotW = rect.width - padL - padR;
   const i = Math.floor(((x - padL) / plotW) * lastData.candles.length);
   hoverIdx = (i >= 0 && i < lastData.candles.length) ? i : -1;
+  // Order book walls
+  const wl = d.walls;
+  if (wl) {
+    const wf = $("wallFeeds");
+    if (wf && wl.ex_ok) {
+      wf.innerHTML = ["BN", "OKX", "BYB", "GATE"].map((k) => {
+        const ok = wl.ex_ok[k];
+        return `<span class="feed-pill ${ok ? "on" : ""}">${k}</span>`;
+      }).join("");
+    }
+    $("wallBidTot").textContent = "买墙 " + fmtUsd(wl.bid_total || 0);
+    $("wallAskTot").textContent = "卖墙 " + fmtUsd(wl.ask_total || 0);
+    const wTot = (wl.bid_total || 0) + (wl.ask_total || 0);
+    const bp = wTot > 0 ? (wl.bid_total / wTot * 100) : 50;
+    $("wallBidBar").style.width = bp.toFixed(1) + "%";
+    $("wallAskBar").style.width = (100 - bp).toFixed(1) + "%";
+
+    const wList = $("wallList");
+    wList.innerHTML = "";
+    const mkWallRow = (item, cls) => {
+      const row = document.createElement("div");
+      row.className = `wall-row ${cls}`;
+      row.onclick = () => copyPrice(item.price);
+      const exHtml = Object.entries(item.ex || {}).slice(0, 3).map(([ex, u]) =>
+        `<span class="ex-badge ex-${ex}">${ex} ${fmtUsd(u)}</span>`
+      ).join("");
+      const sign = item.dist_pct >= 0 ? "+" : "";
+      row.innerHTML = `
+        <div class="wall-fill" style="width:${item.ratio}%"></div>
+        <div class="wall-px ${cls === "ask" ? "dn" : "up"}">${fmtPx(item.price)}</div>
+        <div class="wall-ex">${exHtml}</div>
+        <div class="wall-usd" style="color:${item.usd >= 5e6 ? "var(--amber)" : "var(--text)"}">
+          <div>${fmtUsd(item.usd)}</div>
+          <div style="font-size:10.5px;font-weight:400;color:var(--muted)">${sign}${item.dist_pct}%</div>
+        </div>
+      `;
+      return row;
+    };
+    (wl.asks || []).forEach((it) => wList.appendChild(mkWallRow(it, "ask")));
+    const wDiv = document.createElement("div");
+    wDiv.className = "wall-div";
+    wDiv.textContent = `── 现价 ${fmtPx(tk.last)}（聚合步长 ${wl.step}） ──`;
+    wList.appendChild(wDiv);
+    (wl.bids || []).forEach((it) => wList.appendChild(mkWallRow(it, "bid")));
+  }
+
   drawChart();
 });
 $("chartCanvas").addEventListener("mouseleave", () => { hoverIdx = -1; hoverY = -1; drawChart(); });

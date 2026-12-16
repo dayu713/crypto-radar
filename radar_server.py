@@ -353,6 +353,7 @@ def build_snapshot(inst_id: str, bar: str) -> dict[str, Any]:
             okx_rows.append({"ts_ms": ts_ms, "side": side, "price": px_l, "usd": usd})
     multi_liq.AGGREGATOR.ingest_okx(coin, okx_rows)
     liq_summary = multi_liq.AGGREGATOR.get_summary(coin)
+    walls_summary = multi_liq.fetch_orderbook_walls(coin, last_px, ttl=10.0)
 
     return {
         "updated_at": dt.datetime.now().strftime("%H:%M:%S"),
@@ -388,6 +389,7 @@ def build_snapshot(inst_id: str, bar: str) -> dict[str, Any]:
         "three_bar": three_bar,
         "candles": chart_bars[-90:],
         "liquidations": liq_summary,
+        "walls": walls_summary,
     }
 
 
