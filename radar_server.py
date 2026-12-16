@@ -503,6 +503,110 @@ def detect_fresh_3x5m_signals(
     return list(best_by_dir.values())
 
 
+def evaluate_major_level_alerts(
+    snap: dict[str, Any],
+    bars_5m: list[dict[str, float]],
+    state: dict[str, Any],
+    now: float,
+    major_min_weight: float = 3.5,
+    approach_pct: float = 0.0040,
+    touch_pct: float = 0.0008,
+    followup_seconds: float = 300.0,
+    cooldown_seconds: float = 1800.0,
+) -> list[tuple[str, str]]:
+    """Evaluate 3-stage major S/R alerts (approaching -> touched -> 5m follow-up).
+
+    Mutates `state` in place and returns list of (title, body) notifications to send.
+    """
+    alerts: list[tuple[str, str]] = []
+    last_px = float(snap["ticker"]["last"])
+    cur_5m = bars_5m[-1] if bars_5m else None
+
+    zone_cd: dict[tuple[str, int], float] = state.setdefault("zone_cd", {})
+    pending_5m: list[dict[str, Any]] = state.setdefault("pending_5m", [])
+
+    # 1) Fire any due 5-minute post-touch follow-ups
+    still_pending: list[dict[str, Any]] = []
+    for item in pending_5m:
+        if now >= item["due_ts"]:
+            lv_px = item["price"]
+            labels = item["labels"]
+            kind = item["kind"]
+            diff_pts = last_px - lv_px
+            diff_pct = (diff_pts / lv_px) * 100.0 if lv_px > 0 else 0.0
+            if kind == "resistance":
+                if diff_pct <= -0.10:
+                    verdict = f"已遇阻回落 {abs(diff_pts):.0f}点 ({diff_pct:.2f}%)"
+                elif diff_pct >= 0.10:
+                    verdict = f"仍在阻力上方 +{diff_pts:.0f}点 (+{diff_pct:.2f}%)，留意真突破"
+                else:
+                    verdict = f"仍贴线震荡 ({diff_pts:+.0f}点)"
+            else:
+                if diff_pct >= 0.10:
+                    verdict = f"已企稳反弹 +{diff_pts:.0f}点 (+{diff_pct:.2f}%)"
+                elif diff_pct <= -0.10:
+                    verdict = f"仍在支撑下方 {diff_pts:.0f}点 ({diff_pct:.2f}%)，留意真跌破"
+                else:
+                    verdict = f"仍贴线震荡 ({diff_pts:+.0f}点)"
+            alerts.append((
+                "⏱️ BTC 触位5分钟复核",
+                f"现价 {last_px:.1f} | 相对 {lv_px:.1f}（{labels}）：{verdict}",
+            ))
+        else:
+            still_pending.append(item)
+    state["pending_5m"] = still_pending
+
+    # 2) Check major S/R levels for touch and approach
+    major_levels = [
+        lv for lv in (snap.get("resistances", []) + snap.get("supports", []))
+        if float(lv.get("weight", 0)) >= major_min_weight
+    ]
+    # Sort by closest to current price first
+    major_levels.sort(key=lambda lv: abs(float(lv["price"]) - last_px))
+
+    for lv in major_levels:
+        lv_px = float(lv["price"])
+        if lv_px <= 0:
+            continue
+        kind = lv.get("kind", "resistance" if lv_px >= last_px else "support")
+        kind_cn = "大阻力" if kind == "resistance" else "大支撑"
+        labels = "/".join(lv.get("labels", [])[:2]) or kind_cn
+        rel_dist = abs(last_px - lv_px) / lv_px
+        zone_bucket = int(round(lv_px / max(1.0, last_px * 0.0025)))
+
+        bar_touched = bool(cur_5m and cur_5m["l"] <= lv_px <= cur_5m["h"])
+        is_touched = (rel_dist <= touch_pct) or bar_touched
+
+        if is_touched:
+            last_touch = zone_cd.get(("touch", zone_bucket))
+            if last_touch is None or (now - last_touch) >= cooldown_seconds:
+                zone_cd[("touch", zone_bucket)] = now
+                # Suppress approach alert for the same zone right after touch
+                zone_cd[("approach", zone_bucket)] = now
+                alerts.append((
+                    f"⚡ BTC 已打到{kind_cn}",
+                    f"现价 {last_px:.1f} | 已触及 {lv_px:.1f}（{labels}），留意反弹/破位，5分钟后将自动复核",
+                ))
+                state["pending_5m"].append({
+                    "due_ts": now + followup_seconds,
+                    "price": lv_px,
+                    "kind": kind,
+                    "labels": labels,
+                    "zone_bucket": zone_bucket,
+                })
+        elif rel_dist <= approach_pct:
+            last_app = zone_cd.get(("approach", zone_bucket))
+            if last_app is None or (now - last_app) >= cooldown_seconds:
+                zone_cd[("approach", zone_bucket)] = now
+                pts = abs(lv_px - last_px)
+                alerts.append((
+                    f"🔔 BTC 逼近{kind_cn}",
+                    f"现价 {last_px:.1f} | 距 {lv_px:.1f}（{labels}）仅 {pts:.0f}点 ({rel_dist*100:.2f}%)，可提前准备挂单",
+                ))
+
+    return alerts
+
+
 def start_btc_bark_monitor(config_path: Path = BARK_CONFIG_PATH) -> None:
     cfg: dict[str, Any] = {}
     if config_path.exists():
@@ -515,16 +619,18 @@ def start_btc_bark_monitor(config_path: Path = BARK_CONFIG_PATH) -> None:
         return
     group = os.environ.get("BARK_GROUP") or cfg.get("group", "BTC雷达")
     ttl = int(os.environ.get("BARK_TTL") or cfg.get("ttl", 600))
-    min_weight = float(os.environ.get("BARK_MIN_WEIGHT") or cfg.get("min_weight", 2.5))
+    min_weight = float(os.environ.get("BARK_MIN_WEIGHT") or cfg.get("min_weight", 3.5))
+    major_min_weight = float(os.environ.get("BARK_MAJOR_WEIGHT") or max(3.5, min_weight))
     poll_seconds = float(cfg.get("poll_seconds", 20.0))
     cooldown_seconds = float(cfg.get("cooldown_seconds", 1800.0))
 
     sent_bar_keys: set[tuple[str, int]] = set()
     zone_last_sent: dict[tuple[str, int], float] = {}
+    level_state: dict[str, Any] = {}
 
     def _loop() -> None:
         print(
-            f"[Bark] BTC 3x5m monitor active ({inst_id}, min_weight={min_weight}, poll={poll_seconds}s)",
+            f"[Bark] BTC monitor active ({inst_id}, major_w={major_min_weight}, 3x5m_w={min_weight}, poll={poll_seconds}s)",
             flush=True,
         )
         while True:
@@ -532,8 +638,22 @@ def start_btc_bark_monitor(config_path: Path = BARK_CONFIG_PATH) -> None:
                 snap = build_snapshot(inst_id, "15m")
                 raw_5m = fetch_okx(f"/api/v5/market/candles?instId={inst_id}&bar=5m&limit=15", ttl=8.0)["data"]
                 bars_5m = parse_candles(raw_5m)
-                signals = detect_fresh_3x5m_signals(snap, bars_5m, min_weight=min_weight)
                 now = time.time()
+
+                # A) Major S/R 3-stage alerts: approaching -> touched -> 5m follow-up
+                for title, body in evaluate_major_level_alerts(
+                    snap,
+                    bars_5m,
+                    level_state,
+                    now,
+                    major_min_weight=major_min_weight,
+                    cooldown_seconds=cooldown_seconds,
+                ):
+                    if send_bark(bark_key, title, body, group=group, ttl=ttl):
+                        print(f"[Bark] Sent: {title} | {body}", flush=True)
+
+                # B) Confirmed 3*5min clean separation alert
+                signals = detect_fresh_3x5m_signals(snap, bars_5m, min_weight=min_weight)
                 for sig in signals:
                     d = sig["direction"]
                     lv = sig["level"]
