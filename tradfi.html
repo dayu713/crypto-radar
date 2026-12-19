@@ -1,0 +1,1022 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>黄金 · 美股专属看盘雷达 (XAU / SOXL / QQQ / TSLA)</title>
+<style>
+  :root {
+    --bg: #0b0e14;
+    --panel: #121722;
+    --panel-2: #171d2b;
+    --border: #232b3e;
+    --text: #e6ecf5;
+    --muted: #8a96ad;
+    --green: #16c784;
+    --green-soft: rgba(22, 199, 132, 0.14);
+    --red: #ea3943;
+    --red-soft: rgba(234, 57, 67, 0.14);
+    --amber: #f5b942;
+    --amber-soft: rgba(245, 185, 66, 0.16);
+    --cyan: #38bdf8;
+    --accent: #6366f1;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Segoe UI", Roboto, sans-serif;
+    font-size: 13px;
+    line-height: 1.45;
+    min-height: 100vh;
+  }
+  .topbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px 14px;
+    padding: 12px 18px;
+    background: var(--panel);
+    border-bottom: 1px solid var(--border);
+    position: sticky;
+    top: 0;
+    z-index: 20;
+  }
+  .brand { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 12px; }
+  .dot-live {
+    width: 9px; height: 9px; border-radius: 50%;
+    background: var(--amber);
+    box-shadow: 0 0 8px var(--amber);
+    animation: pulse 1.8s infinite;
+    flex-shrink: 0;
+  }
+  @keyframes pulse { 0%,100%{opacity:1;} 50%{opacity:.35;} }
+  .site-title { font-size: 15px; font-weight: 700; letter-spacing: 0.2px; }
+  button, .nav-link {
+    background: var(--panel-2);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 6px 10px;
+    font-size: 12.5px;
+    cursor: pointer;
+    outline: none;
+    text-decoration: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+  button:hover, .nav-link:hover { border-color: #3a4663; }
+  .nav-link {
+    background: rgba(99, 102, 241, 0.14);
+    border-color: rgba(99, 102, 241, 0.45);
+    color: #c7d2fe;
+    font-weight: 600;
+  }
+  .tf-group { display: flex; gap: 4px; }
+  .tf-btn.active {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #fff;
+    font-weight: 600;
+  }
+  .metrics-strip {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px 14px;
+    color: var(--muted);
+    font-size: 12px;
+  }
+  .metrics-strip b { color: var(--text); font-weight: 600; font-variant-numeric: tabular-nums; }
+
+  .up { color: var(--green); }
+  .dn { color: var(--red); }
+  .bg-up { background: var(--green-soft); color: var(--green); }
+  .bg-dn { background: var(--red-soft); color: var(--red); }
+  .bg-range { background: var(--amber-soft); color: var(--amber); }
+
+  /* 4-Card Overview Strip */
+  .overview-wrap {
+    max-width: 1680px;
+    margin: 0 auto;
+    padding: 12px 16px 0;
+  }
+  .overview-grid {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 10px;
+  }
+  @media (max-width: 1024px) {
+    .overview-grid { grid-template-columns: repeat(2, 1fr); }
+  }
+  @media (max-width: 640px) {
+    .overview-wrap { padding: 8px 10px 0; }
+    .overview-grid { grid-template-columns: 1fr 1fr; gap: 8px; }
+  }
+  @media (max-width: 440px) {
+    .overview-grid { grid-template-columns: 1fr; }
+  }
+  .ov-card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 11px 12px;
+    cursor: pointer;
+    transition: border-color .15s, background .15s, transform .12s;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .ov-card:hover { border-color: #465475; background: #151b29; }
+  .ov-card.active {
+    border-color: var(--amber);
+    background: #171e2f;
+    box-shadow: 0 0 0 1px rgba(245, 185, 66, 0.35);
+  }
+  .ov-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 6px; }
+  .ov-name { font-size: 13.5px; font-weight: 700; color: var(--text); }
+  .ov-tag { font-size: 10.5px; color: var(--muted); }
+  .ov-bias {
+    padding: 2px 6px;
+    border-radius: 4px;
+    font-size: 10.5px;
+    font-weight: 700;
+    white-space: nowrap;
+  }
+  .ov-price-row { display: flex; align-items: baseline; justify-content: space-between; gap: 6px; }
+  .ov-px { font-size: 20px; font-weight: 700; font-variant-numeric: tabular-nums; }
+  .chg-pill {
+    padding: 2px 7px;
+    border-radius: 999px;
+    font-weight: 600;
+    font-size: 11.5px;
+    font-variant-numeric: tabular-nums;
+  }
+  .ov-sr {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    font-size: 11px;
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+    border-top: 1px solid rgba(35,43,62,0.7);
+    padding-top: 5px;
+  }
+  .ov-sr-row { display: flex; justify-content: space-between; gap: 4px; }
+  .ov-foot {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 4px;
+    font-size: 10.5px;
+    color: var(--muted);
+  }
+  .ov-tb-pill {
+    padding: 1px 5px;
+    border-radius: 4px;
+    font-size: 10.5px;
+    font-weight: 600;
+  }
+
+  /* Main Layout */
+  .layout {
+    display: grid;
+    grid-template-columns: 1fr 370px;
+    gap: 12px;
+    padding: 12px 16px 24px;
+    max-width: 1680px;
+    margin: 0 auto;
+  }
+  @media (max-width: 1024px) {
+    .layout { grid-template-columns: 1fr; }
+  }
+  @media (max-width: 640px) {
+    .topbar { padding: 10px 12px; }
+    .layout { padding: 8px 10px 20px; gap: 10px; }
+  }
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    overflow: hidden;
+  }
+  .card-hd {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+    padding: 10px 14px;
+    border-bottom: 1px solid var(--border);
+    font-weight: 600;
+    font-size: 13px;
+  }
+  .card-hd .sub { color: var(--muted); font-weight: 400; font-size: 11.5px; }
+  .left-col { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+  .right-col { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+
+  .chart-wrap { position: relative; width: 100%; height: 420px; background: #0e131d; }
+  @media (max-width: 640px) {
+    .chart-wrap { height: 300px; }
+  }
+  canvas { display: block; width: 100%; height: 100%; }
+  .chart-legend {
+    position: absolute;
+    top: 8px; left: 12px;
+    font-size: 11.5px;
+    color: var(--muted);
+    pointer-events: none;
+    display: flex;
+    gap: 10px;
+    flex-wrap: wrap;
+    background: rgba(11,14,20,0.72);
+    padding: 3px 8px;
+    border-radius: 5px;
+  }
+  .chart-legend b { font-weight: 600; font-variant-numeric: tabular-nums; }
+
+  /* Strategy & 1-2-3-6 Scale-In Panel */
+  .plan-body { padding: 12px 14px; display: flex; flex-direction: column; gap: 10px; }
+  .plan-note {
+    background: rgba(245, 185, 66, 0.08);
+    border-left: 3px solid var(--amber);
+    border-radius: 6px;
+    padding: 8px 11px;
+    color: #e6dfd0;
+    font-size: 12.5px;
+  }
+  .plan-params {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 8px;
+  }
+  @media (max-width: 640px) {
+    .plan-params { grid-template-columns: repeat(2, 1fr); }
+  }
+  .param-box {
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 7px 9px;
+    text-align: center;
+  }
+  .param-box .k { color: var(--muted); font-size: 11px; }
+  .param-box .v { font-size: 14px; font-weight: 700; margin-top: 2px; font-variant-numeric: tabular-nums; }
+  .grid-two {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 10px;
+  }
+  @media (max-width: 760px) {
+    .grid-two { grid-template-columns: 1fr; }
+  }
+  .scale-box {
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    overflow: hidden;
+  }
+  .scale-box.short-box { border-top: 3px solid var(--red); }
+  .scale-box.long-box { border-top: 3px solid var(--green); }
+  .scale-hd {
+    padding: 8px 11px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 6px;
+    font-weight: 700;
+    font-size: 12.5px;
+  }
+  .scale-hd .anchor { font-size: 11.5px; color: var(--muted); font-weight: 500; }
+  .scale-table { width: 100%; border-collapse: collapse; font-size: 12px; font-variant-numeric: tabular-nums; }
+  .scale-table th {
+    text-align: left;
+    color: var(--muted);
+    font-weight: 500;
+    padding: 5px 10px;
+    border-bottom: 1px solid rgba(35,43,62,0.7);
+  }
+  .scale-table td {
+    padding: 5px 10px;
+    border-bottom: 1px solid rgba(35,43,62,0.4);
+  }
+  .scale-table tr.clickable:hover { background: #1e273a; cursor: pointer; }
+  .scale-table td.px-cell { font-weight: 700; }
+  .scale-summary {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 6px;
+    padding: 8px 10px;
+    background: rgba(11,14,20,0.45);
+    font-size: 11.5px;
+  }
+  .scale-sum-item {
+    background: rgba(255,255,255,0.03);
+    border-radius: 5px;
+    padding: 5px 6px;
+    text-align: center;
+    cursor: pointer;
+    border: 1px solid transparent;
+  }
+  .scale-sum-item:hover { border-color: #465475; }
+  .scale-sum-item .k { color: var(--muted); font-size: 10.5px; }
+  .scale-sum-item .v { font-weight: 700; font-variant-numeric: tabular-nums; margin-top: 1px; }
+
+  /* Right column cards */
+  .rhythm-body { padding: 12px 14px; display: flex; flex-direction: column; gap: 10px; }
+  .bias-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+  .bias-badge { font-size: 15px; font-weight: 700; padding: 4px 12px; border-radius: 6px; }
+  .hint-box {
+    background: var(--panel-2);
+    border-left: 3px solid var(--accent);
+    padding: 8px 10px;
+    border-radius: 4px;
+    color: #cdd6e6;
+    font-size: 12.5px;
+  }
+  .mini-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+  .mini-stat { background: var(--panel-2); padding: 7px 9px; border-radius: 6px; border: 1px solid var(--border); }
+  .mini-stat .k { color: var(--muted); font-size: 11px; }
+  .mini-stat .v { font-size: 13.5px; font-weight: 700; margin-top: 2px; font-variant-numeric: tabular-nums; }
+
+  /* 3-Bar Confirmation Lamps */
+  .tb-body { padding: 10px 12px; display: flex; flex-direction: column; gap: 8px; }
+  .tb-ref { display: flex; justify-content: space-between; gap: 6px; flex-wrap: wrap; font-size: 11.5px; color: var(--muted); }
+  .tb-ref b { font-variant-numeric: tabular-nums; }
+  .tb-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
+  .tb-cell {
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 6px 8px;
+    text-align: center;
+  }
+  .tb-cell .tf { font-size: 11px; color: var(--muted); margin-bottom: 3px; font-weight: 600; }
+  .tb-pill {
+    display: block;
+    font-size: 11px;
+    padding: 2px 4px;
+    border-radius: 4px;
+    margin-top: 3px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+  }
+  .tb-wait { background: rgba(255,255,255,0.05); color: var(--muted); }
+  .tb-prog-dn { background: rgba(234,57,67,0.16); color: #ff8a90; }
+  .tb-ok-dn { background: rgba(234,57,67,0.32); color: #ff6b72; border: 1px solid rgba(234,57,67,0.7); }
+  .tb-prog-up { background: rgba(22,199,132,0.16); color: #6ee7b7; }
+  .tb-ok-up { background: rgba(22,199,132,0.32); color: #34d399; border: 1px solid rgba(22,199,132,0.7); }
+
+  /* S/R Ladder */
+  .ladder { padding: 8px 10px; display: flex; flex-direction: column; gap: 5px; max-height: 460px; overflow-y: auto; }
+  .sr-filter { display: flex; gap: 4px; }
+  .sr-filter button { padding: 2px 8px; font-size: 11.5px; }
+  .sr-filter button.active { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+  .lvl-row {
+    display: grid;
+    grid-template-columns: 88px 1fr 76px;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 8px;
+    border-radius: 6px;
+    background: var(--panel-2);
+    border: 1px solid transparent;
+    cursor: pointer;
+    transition: border-color .15s, background .15s;
+  }
+  .lvl-row:hover { border-color: #465475; background: #1c2436; }
+  .lvl-row.res { border-left: 3px solid var(--red); }
+  .lvl-row.sup { border-left: 3px solid var(--green); }
+  .lvl-row.strong { box-shadow: inset 0 0 0 1px rgba(255,255,255,0.06); }
+  .lvl-px { font-weight: 700; font-size: 13.5px; font-variant-numeric: tabular-nums; }
+  .lvl-tags { display: flex; flex-wrap: wrap; gap: 4px; }
+  .tag {
+    font-size: 10.5px;
+    padding: 1px 5px;
+    border-radius: 4px;
+    background: rgba(255,255,255,0.06);
+    color: #c2cde0;
+  }
+  .tag.strong-tag { background: rgba(245, 185, 66, 0.18); color: var(--amber); font-weight: 600; }
+  .lvl-dist { text-align: right; font-size: 11.5px; font-variant-numeric: tabular-nums; color: var(--muted); }
+  .now-divider {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 6px 10px;
+    border-radius: 6px;
+    background: rgba(99, 102, 241, 0.15);
+    border: 1px dashed var(--accent);
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .toast {
+    position: fixed; bottom: 18px; right: 18px;
+    background: #1f293d; color: #fff; border: 1px solid var(--amber);
+    padding: 8px 14px; border-radius: 8px; font-size: 12.5px;
+    opacity: 0; pointer-events: none; transition: opacity .2s;
+    z-index: 99;
+  }
+  .toast.show { opacity: 1; }
+</style>
+</head>
+<body>
+  <div class="topbar">
+    <div class="brand">
+      <div class="dot-live" id="liveDot"></div>
+      <span class="site-title">黄金 · 美股专属看盘雷达</span>
+      <div class="tf-group" id="tfGroup">
+        <button class="tf-btn" data-bar="5m">5m</button>
+        <button class="tf-btn active" data-bar="15m">15m</button>
+        <button class="tf-btn" data-bar="1H">1H</button>
+        <button class="tf-btn" data-bar="4H">4H</button>
+      </div>
+    </div>
+    <div class="metrics-strip">
+      <span>24H高 <b id="hi24">--</b></span>
+      <span>24H低 <b id="lo24">--</b></span>
+      <span>更新 <b id="updAt">--</b></span>
+      <button id="btnRefresh">立即刷新</button>
+      <a class="nav-link" href="/">← 加密货币雷达</a>
+    </div>
+  </div>
+
+  <div class="overview-wrap">
+    <div class="overview-grid" id="overviewGrid">
+      <div class="ov-card active"><div class="ov-name">加载 4 品种实时概览中...</div></div>
+    </div>
+  </div>
+
+  <div class="layout">
+    <div class="left-col">
+      <div class="card">
+        <div class="card-hd">
+          <span><b id="curTitle">黄金 Gold</b> 实时 K 线 + 强压/强撑 <span class="sub" id="chartTitle">(15m)</span></span>
+          <span class="sub">点击下方价格可一键复制挂单</span>
+        </div>
+        <div class="chart-wrap">
+          <div class="chart-legend" id="legend">加载中...</div>
+          <canvas id="chartCanvas"></canvas>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-hd">
+          <span>品种专属实战 &amp; 1-2-3-6 分批挂单方案</span>
+          <span class="sub" id="profileTag">--</span>
+        </div>
+        <div class="plan-body">
+          <div class="plan-note" id="profileNote">正在读取品种专属参数...</div>
+          <div class="plan-params">
+            <div class="param-box"><div class="k">反弹止盈参考</div><div class="v up" id="pBounceTp">--</div></div>
+            <div class="param-box"><div class="k">单笔反弹止损</div><div class="v dn" id="pBounceSl">--</div></div>
+            <div class="param-box"><div class="k">1-2-3-6 挂单间距</div><div class="v" style="color:var(--amber)" id="pGridStep">--</div></div>
+            <div class="param-box"><div class="k">破位追踪止盈</div><div class="v" style="color:var(--cyan)" id="pTrail">--</div></div>
+          </div>
+          <div class="grid-two" id="scaleGrid">
+            <div class="scale-box short-box" id="shortScaleBox"></div>
+            <div class="scale-box long-box" id="longScaleBox"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="right-col">
+      <div class="card">
+        <div class="card-hd">
+          <span>当前盘面节奏判定</span>
+          <span class="sub">4H + 1H 共振结构</span>
+        </div>
+        <div class="rhythm-body">
+          <div class="bias-row">
+            <span class="bias-badge bg-range" id="biasBadge">--</span>
+            <span style="color:var(--muted);font-size:12px;">多空切换线: <b id="flipPx" style="color:var(--amber);cursor:pointer;" title="点击复制">--</b></span>
+          </div>
+          <div class="hint-box" id="actionHint">正在加载实时行情结构...</div>
+          <div class="mini-grid">
+            <div class="mini-stat"><div class="k">4H RSI(14)</div><div class="v" id="rsi4h">--</div></div>
+            <div class="mini-stat"><div class="k">1H RSI(14)</div><div class="v" id="rsi1h">--</div></div>
+            <div class="mini-stat"><div class="k">1H ATR 波动</div><div class="v" id="atr1h">--</div></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-hd">
+          <span>3 根 K 线真破位确认灯</span>
+          <span class="sub">连 3 根不碰线 = 确认</span>
+        </div>
+        <div class="tb-body">
+          <div class="tb-ref">
+            <span>上方最近线: <b class="dn" id="tbRefRes">--</b></span>
+            <span>下方最近线: <b class="up" id="tbRefSup">--</b></span>
+          </div>
+          <div class="tb-grid" id="tbGrid"></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-hd">
+          <span>动态阻力 / 支撑价位梯队</span>
+          <div class="sr-filter" id="srFilter">
+            <button data-mode="strong" class="active">仅强位</button>
+            <button data-mode="all">全部(可滚)</button>
+          </div>
+        </div>
+        <div class="ladder" id="srLadder"></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast" id="toast">已复制价格</div>
+
+<script>
+const DEFAULT_DECIMALS = {
+  "XAU-USDT-SWAP": 1,
+  "SOXL-USDT-SWAP": 2,
+  "QQQ-USDT-SWAP": 2,
+  "TSLA-USDT-SWAP": 2,
+};
+let curInst = "XAU-USDT-SWAP";
+let curBar = "15m";
+let srMode = "strong";
+let lastData = null;
+let lastOverview = null;
+let hoverIdx = -1;
+let hoverY = -1;
+
+const $ = (id) => document.getElementById(id);
+
+function getDecimals(instId, profile) {
+  if (profile && typeof profile.decimals === "number") return profile.decimals;
+  if (instId && typeof DEFAULT_DECIMALS[instId] === "number") return DEFAULT_DECIMALS[instId];
+  return 2;
+}
+
+function fmtPx(v, dec) {
+  if (v == null || Number.isNaN(Number(v))) return "--";
+  const d = typeof dec === "number" ? dec : getDecimals(curInst, lastData && lastData.profile);
+  return Number(v).toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d });
+}
+
+function showToast(msg) {
+  const t = $("toast");
+  t.textContent = msg;
+  t.classList.add("show");
+  setTimeout(() => t.classList.remove("show"), 1600);
+}
+
+function copyPrice(px) {
+  navigator.clipboard?.writeText(String(px))
+    .then(() => showToast("已复制价格: " + px))
+    .catch(() => showToast("价格: " + px));
+}
+
+async function fetchOverview() {
+  try {
+    const resp = await fetch("/api/tradfi-overview");
+    const data = await resp.json();
+    if (data.error) throw new Error(data.error);
+    lastOverview = data;
+    renderOverview(data);
+  } catch (e) {
+    console.error("overview error:", e);
+  }
+}
+
+function renderOverview(ov) {
+  const grid = $("overviewGrid");
+  const items = ov.items || [];
+  if (!items.length) return;
+  grid.innerHTML = "";
+  items.forEach((it) => {
+    const prof = it.profile || {};
+    const dec = getDecimals(it.instId, prof);
+    const card = document.createElement("div");
+    card.className = "ov-card" + (it.instId === curInst ? " active" : "");
+    card.onclick = () => {
+      if (curInst !== it.instId) {
+        curInst = it.instId;
+        hoverIdx = -1;
+        hoverY = -1;
+        renderOverview(ov);
+        fetchDetail();
+      }
+    };
+
+    const biasCls = it.bias_code === "bull" ? "bg-up" : it.bias_code === "bear" ? "bg-dn" : "bg-range";
+    const chgCls = it.chg24_pct >= 0 ? "bg-up" : "bg-dn";
+    const chgSign = it.chg24_pct >= 0 ? "+" : "";
+    const pxCls = it.chg24_pct >= 0 ? "up" : "dn";
+
+    const resTxt = it.near_res ? `${fmtPx(it.near_res.price, dec)} (+${it.near_res.dist_pct}%)` : "--";
+    const supTxt = it.near_sup ? `${fmtPx(it.near_sup.price, dec)} (${it.near_sup.dist_pct}%)` : "--";
+
+    const tb5 = it.tb5m || {};
+    const br = tb5.below_res || {};
+    const as = tb5.above_sup || {};
+    let tbText = "3×5m 盘整";
+    let tbCls = "tb-wait";
+    if (br.confirmed) {
+      tbText = "3×5m 破位空";
+      tbCls = "tb-ok-dn";
+    } else if (as.confirmed) {
+      tbText = "3×5m 站稳多";
+      tbCls = "tb-ok-up";
+    } else if ((br.count || 0) >= 2) {
+      tbText = `3×5m 偏空 ${br.count}/3`;
+      tbCls = "tb-prog-dn";
+    } else if ((as.count || 0) >= 2) {
+      tbText = `3×5m 偏多 ${as.count}/3`;
+      tbCls = "tb-prog-up";
+    }
+
+    card.innerHTML = `
+      <div class="ov-top">
+        <div>
+          <div class="ov-name">${prof.name || it.instId}</div>
+          <div class="ov-tag">${prof.tag || ""}</div>
+        </div>
+        <span class="ov-bias ${biasCls}">${it.bias || "--"}</span>
+      </div>
+      <div class="ov-price-row">
+        <span class="ov-px ${pxCls}">${fmtPx(it.last, dec)}</span>
+        <span class="chg-pill ${chgCls}">${chgSign}${Number(it.chg24_pct).toFixed(2)}%</span>
+      </div>
+      <div class="ov-sr">
+        <div class="ov-sr-row"><span>强压</span><span class="dn">${resTxt}</span></div>
+        <div class="ov-sr-row"><span>强撑</span><span class="up">${supTxt}</span></div>
+      </div>
+      <div class="ov-foot">
+        <span>1H ATR ${it.atr_1h_pct}%</span>
+        <span class="ov-tb-pill ${tbCls}">${tbText}</span>
+      </div>
+    `;
+    grid.appendChild(card);
+  });
+}
+
+async function fetchDetail() {
+  try {
+    const resp = await fetch(`/api/radar?instId=${encodeURIComponent(curInst)}&bar=${encodeURIComponent(curBar)}`);
+    const data = await resp.json();
+    if (data.error) throw new Error(data.error);
+    lastData = data;
+    renderDetail(data);
+  } catch (e) {
+    console.error("detail error:", e);
+    $("actionHint").textContent = "拉取行情失败，将在 5 秒后重试: " + e.message;
+  }
+}
+
+function renderScaleBox(elId, plan, isShort, dec) {
+  const box = $(elId);
+  const titleTxt = isShort ? "强压 1-2-3-6 分批空" : "强撑 1-2-3-6 分批多";
+  const pxCls = isShort ? "dn" : "up";
+  if (!plan || !plan.entries || plan.entries.length < 4) {
+    box.innerHTML = `
+      <div class="scale-hd"><span class="${pxCls}">${titleTxt}</span><span class="anchor">暂无强位锚点</span></div>
+      <div style="padding:14px;text-align:center;color:var(--muted);font-size:12px;">当前区间暂未识别到可用强位，可切换周期或稍后刷新。</div>
+    `;
+    return;
+  }
+  const rowsHtml = plan.entries.map((px, i) => {
+    const w = (plan.weights && plan.weights[i]) || [1, 2, 3, 6][i];
+    const tag = i === 0 ? "首单(锚)" : `补仓第${i}档`;
+    return `<tr class="clickable" onclick="copyPrice('${px}')">
+      <td>${tag}</td>
+      <td><b>${w} 份</b></td>
+      <td class="px-cell ${pxCls}" style="text-align:right;">${fmtPx(px, dec)}</td>
+    </tr>`;
+  }).join("");
+
+  box.innerHTML = `
+    <div class="scale-hd">
+      <span class="${pxCls}">${titleTxt}</span>
+      <span class="anchor">${plan.label || ""} · ${fmtPx(plan.anchor, dec)}</span>
+    </div>
+    <table class="scale-table">
+      <thead><tr><th>档位</th><th>比例</th><th style="text-align:right;">挂单价 (点击复制)</th></tr></thead>
+      <tbody>${rowsHtml}</tbody>
+    </table>
+    <div class="scale-summary">
+      <div class="scale-sum-item" onclick="copyPrice('${plan.avg_full}')" title="点击复制均价">
+        <div class="k">满仓均价</div>
+        <div class="v" style="color:var(--amber)">${fmtPx(plan.avg_full, dec)}</div>
+      </div>
+      <div class="scale-sum-item" onclick="copyPrice('${plan.tp}')" title="点击复制止盈">
+        <div class="k">回弹止盈</div>
+        <div class="v up">${fmtPx(plan.tp, dec)}</div>
+      </div>
+      <div class="scale-sum-item" onclick="copyPrice('${plan.sl}')" title="点击复制止损">
+        <div class="k">统一硬止损</div>
+        <div class="v dn">${fmtPx(plan.sl, dec)}</div>
+      </div>
+    </div>
+  `;
+}
+
+function renderDetail(d) {
+  const tk = d.ticker;
+  const rh = d.rhythm;
+  const prof = d.profile || {};
+  const dec = getDecimals(d.instId, prof);
+
+  $("curTitle").textContent = prof.name || d.instId;
+  $("chartTitle").textContent = `(${d.bar} · 虚线为多周期关键支撑/阻力)`;
+  $("hi24").textContent = fmtPx(tk.high24h, dec);
+  $("lo24").textContent = fmtPx(tk.low24h, dec);
+  $("updAt").textContent = d.updated_at;
+
+  // Profile & 1-2-3-6 panel
+  $("profileTag").textContent = prof.tag || d.instId;
+  $("profileNote").textContent = prof.note || "按强压/强撑分批挂单并严格绑定硬止损，突破需等待 3×5m 确认。";
+  $("pBounceTp").textContent = prof.bounce_tp_pct != null ? `${prof.bounce_tp_pct}%` : "--";
+  $("pBounceSl").textContent = prof.bounce_sl_pct != null ? `${prof.bounce_sl_pct}%` : "--";
+  $("pGridStep").textContent = prof.grid_step_pct != null ? `${prof.grid_step_pct}% (硬损 ${prof.grid_sl_pct}%)` : "--";
+  $("pTrail").textContent = prof.trail_pct != null ? `${prof.trail_pct}%` : "--";
+
+  const sp = d.scale_plan || {};
+  renderScaleBox("shortScaleBox", sp.short_at_res, true, dec);
+  renderScaleBox("longScaleBox", sp.long_at_sup, false, dec);
+
+  // Rhythm
+  const bBadge = $("biasBadge");
+  bBadge.textContent = rh.bias;
+  bBadge.className = "bias-badge " + (rh.bias_code === "bull" ? "bg-up" : rh.bias_code === "bear" ? "bg-dn" : "bg-range");
+  $("flipPx").textContent = fmtPx(rh.flip_px, dec);
+  $("flipPx").onclick = () => copyPrice(rh.flip_px);
+  $("actionHint").textContent = rh.action_hint;
+  $("rsi4h").textContent = rh.rsi_4h;
+  $("rsi1h").textContent = rh.rsi_1h;
+  $("atr1h").textContent = `${fmtPx(rh.atr_1h, dec)} (${rh.atr_1h_pct}%)`;
+
+  // 3-bar confirmation lamps
+  const threeBar = d.three_bar;
+  if (threeBar) {
+    $("tbRefRes").textContent = threeBar.ref_res ? `${fmtPx(threeBar.ref_res.price, dec)} (${threeBar.ref_res.label})` : "--";
+    $("tbRefSup").textContent = threeBar.ref_sup ? `${fmtPx(threeBar.ref_sup.price, dec)} (${threeBar.ref_sup.label})` : "--";
+    const gridEl = $("tbGrid");
+    gridEl.innerHTML = "";
+    const meta = [
+      ["1m", "3×1m 逃命"],
+      ["5m", "3×5m 日内"],
+      ["15m", "3×15m 趋势"],
+    ];
+    meta.forEach(([tf, label]) => {
+      const f = threeBar.frames?.[tf];
+      if (!f) return;
+      const dn = f.below_res;
+      const up = f.above_sup;
+      const dnCls = dn.confirmed ? "tb-ok-dn" : (dn.count > 0 ? "tb-prog-dn" : "tb-wait");
+      const upCls = up.confirmed ? "tb-ok-up" : (up.count > 0 ? "tb-prog-up" : "tb-wait");
+      const dnTxt = dn.confirmed ? "确认跌破 3/3" : `不碰压 ${dn.count}/3`;
+      const upTxt = up.confirmed ? "确认站稳 3/3" : `不碰撑 ${up.count}/3`;
+      const cell = document.createElement("div");
+      cell.className = "tb-cell";
+      cell.innerHTML = `
+        <div class="tf">${label}</div>
+        <span class="tb-pill ${dnCls}">${dnTxt}</span>
+        <span class="tb-pill ${upCls}">${upTxt}</span>
+      `;
+      gridEl.appendChild(cell);
+    });
+  }
+
+  // S/R Ladder
+  const ladder = $("srLadder");
+  ladder.innerHTML = "";
+  const filterFn = (arr) => srMode === "strong" ? arr.filter((x) => x.strength === "strong") : arr;
+  const resList = filterFn(d.resistances || []);
+  const supList = filterFn(d.supports || []);
+  const resTopDown = [...(resList.length ? resList : (d.resistances || []).slice(0, 3))].sort((a, b) => b.price - a.price);
+  resTopDown.forEach((lv) => ladder.appendChild(makeLevelRow(lv, "res", dec)));
+
+  const nowDiv = document.createElement("div");
+  nowDiv.className = "now-divider";
+  nowDiv.innerHTML = `<span>当前现价</span><span>${fmtPx(tk.last, dec)}</span>`;
+  ladder.appendChild(nowDiv);
+
+  const supTopDown = [...(supList.length ? supList : (d.supports || []).slice(0, 3))].sort((a, b) => b.price - a.price);
+  supTopDown.forEach((lv) => ladder.appendChild(makeLevelRow(lv, "sup", dec)));
+
+  drawChart();
+}
+
+function makeLevelRow(lv, cls, dec) {
+  const row = document.createElement("div");
+  row.className = `lvl-row ${cls} ${lv.strength === "strong" ? "strong" : ""}`;
+  row.onclick = () => copyPrice(lv.price);
+  const strengthLabel = lv.strength === "strong" ? (cls === "res" ? "强压" : "强撑") : (cls === "res" ? "短压" : "短撑");
+  const tagsHtml = `<span class="tag ${lv.strength === "strong" ? "strong-tag" : ""}">${strengthLabel}</span>` +
+    (lv.labels || []).map((lb) => `<span class="tag">${lb}</span>`).join("");
+  const sign = lv.dist_pts >= 0 ? "+" : "";
+  row.innerHTML = `
+    <div class="lvl-px ${cls === "res" ? "dn" : "up"}">${fmtPx(lv.price, dec)}</div>
+    <div class="lvl-tags">${tagsHtml}</div>
+    <div class="lvl-dist"><div>${sign}${lv.dist_pts}</div><div>${sign}${lv.dist_pct}%</div></div>
+  `;
+  return row;
+}
+
+function drawChart() {
+  if (!lastData || !lastData.candles || !lastData.candles.length) return;
+  const dec = getDecimals(lastData.instId, lastData.profile);
+  const canvas = $("chartCanvas");
+  const rect = canvas.parentElement.getBoundingClientRect();
+  const dpr = window.devicePixelRatio || 1;
+  canvas.width = Math.floor(rect.width * dpr);
+  canvas.height = Math.floor(rect.height * dpr);
+  const ctx = canvas.getContext("2d");
+  ctx.scale(dpr, dpr);
+
+  const W = rect.width, H = rect.height;
+  const padL = 12, padR = 72, padT = 26, padB = 26;
+  const plotW = W - padL - padR;
+  const plotH = H - padT - padB;
+  const bars = lastData.candles;
+  const lastPx = lastData.ticker.last;
+
+  let minP = Math.min(...bars.map((b) => b.l));
+  let maxP = Math.max(...bars.map((b) => b.h));
+  const rangePct = lastData.instId === "SOXL-USDT-SWAP" ? 0.08 : 0.04;
+  const resPool = srMode === "strong" ? (lastData.resistances || []).filter((x) => x.strength === "strong") : (lastData.resistances || []);
+  const supPool = srMode === "strong" ? (lastData.supports || []).filter((x) => x.strength === "strong") : (lastData.supports || []);
+  const srVisible = [...resPool.slice(0, 5), ...supPool.slice(0, 5)]
+    .filter((lv) => lv.price >= minP * (1 - rangePct) && lv.price <= maxP * (1 + rangePct));
+  srVisible.forEach((lv) => { minP = Math.min(minP, lv.price); maxP = Math.max(maxP, lv.price); });
+  const padP = (maxP - minP) * 0.08 || lastPx * 0.005;
+  minP -= padP; maxP += padP;
+
+  const yOf = (p) => padT + (maxP - p) / (maxP - minP) * plotH;
+  const xStep = plotW / bars.length;
+  const xOf = (i) => padL + (i + 0.5) * xStep;
+
+  ctx.clearRect(0, 0, W, H);
+
+  // Grid lines
+  ctx.strokeStyle = "rgba(35,43,62,0.55)";
+  ctx.lineWidth = 1;
+  ctx.font = "11px -apple-system, sans-serif";
+  ctx.fillStyle = "#7e8ba3";
+  for (let g = 0; g <= 5; g++) {
+    const py = padT + (plotH * g) / 5;
+    const pv = maxP - ((maxP - minP) * g) / 5;
+    ctx.beginPath(); ctx.moveTo(padL, py); ctx.lineTo(W - padR, py); ctx.stroke();
+    ctx.fillText(fmtPx(pv, dec), W - padR + 6, py + 4);
+  }
+
+  // Dynamic S/R horizontal dashed lines
+  srVisible.forEach((lv) => {
+    const y = yOf(lv.price);
+    const isRes = lv.kind === "resistance";
+    ctx.save();
+    ctx.strokeStyle = isRes
+      ? (lv.strength === "strong" ? "rgba(234,57,67,0.88)" : "rgba(234,57,67,0.48)")
+      : (lv.strength === "strong" ? "rgba(22,199,132,0.88)" : "rgba(22,199,132,0.48)");
+    ctx.lineWidth = lv.strength === "strong" ? 1.5 : 1;
+    ctx.setLineDash([5, 4]);
+    ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(W - padR, y); ctx.stroke();
+    ctx.restore();
+
+    ctx.fillStyle = isRes ? "rgba(234,57,67,0.85)" : "rgba(22,199,132,0.85)";
+    ctx.fillRect(W - padR + 2, y - 8, padR - 4, 16);
+    ctx.fillStyle = "#fff";
+    ctx.fillText(fmtPx(lv.price, dec), W - padR + 6, y + 4);
+
+    ctx.fillStyle = isRes ? "rgba(234,57,67,0.92)" : "rgba(22,199,132,0.92)";
+    ctx.fillText(`${(lv.labels && lv.labels[0]) || ""}`, padL + 4, y - 3);
+  });
+
+  // EMA20 & EMA50 curves
+  const drawLine = (key, color) => {
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    bars.forEach((b, i) => {
+      const x = xOf(i), y = yOf(b[key]);
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+  };
+  drawLine("ema20", "#f5b942");
+  drawLine("ema50", "#38bdf8");
+
+  // Candlesticks
+  const bodyW = Math.max(2, xStep * 0.64);
+  bars.forEach((b, i) => {
+    const x = xOf(i);
+    const isUp = b.c >= b.o;
+    const col = isUp ? "#16c784" : "#ea3943";
+    ctx.strokeStyle = col;
+    ctx.fillStyle = col;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(x, yOf(b.h));
+    ctx.lineTo(x, yOf(b.l));
+    ctx.stroke();
+    const yO = yOf(b.o), yC = yOf(b.c);
+    const top = Math.min(yO, yC), bh = Math.max(1.5, Math.abs(yC - yO));
+    ctx.fillRect(x - bodyW / 2, top, bodyW, bh);
+  });
+
+  // Current price line
+  const yNow = yOf(lastPx);
+  ctx.save();
+  ctx.strokeStyle = "#f5b942";
+  ctx.lineWidth = 1;
+  ctx.setLineDash([2, 2]);
+  ctx.beginPath(); ctx.moveTo(padL, yNow); ctx.lineTo(W - padR, yNow); ctx.stroke();
+  ctx.restore();
+  ctx.fillStyle = "#f5b942";
+  ctx.fillRect(W - padR + 2, yNow - 9, padR - 4, 18);
+  ctx.fillStyle = "#0b0e14";
+  ctx.font = "bold 11px -apple-system, sans-serif";
+  ctx.fillText(fmtPx(lastPx, dec), W - padR + 6, yNow + 4);
+  ctx.font = "11px -apple-system, sans-serif";
+
+  // X-axis time ticks
+  ctx.fillStyle = "#7e8ba3";
+  for (let i = 0; i < bars.length; i += Math.max(1, Math.floor(bars.length / 6))) {
+    const dtObj = new Date(bars[i].ts);
+    const lbl = `${String(dtObj.getHours()).padStart(2, "0")}:${String(dtObj.getMinutes()).padStart(2, "0")}`;
+    ctx.fillText(lbl, xOf(i) - 14, H - 8);
+  }
+
+  // Hover crosshair & legend
+  const idx = hoverIdx >= 0 && hoverIdx < bars.length ? hoverIdx : bars.length - 1;
+  const hb = bars[idx];
+  const hd = new Date(hb.ts);
+  const tStr = `${hd.getMonth()+1}-${hd.getDate()} ${String(hd.getHours()).padStart(2,"0")}:${String(hd.getMinutes()).padStart(2,"0")}`;
+  $("legend").innerHTML = `
+    <span style="color:var(--muted)">${tStr}</span>
+    <span>O <b>${fmtPx(hb.o, dec)}</b></span>
+    <span>H <b class="up">${fmtPx(hb.h, dec)}</b></span>
+    <span>L <b class="dn">${fmtPx(hb.l, dec)}</b></span>
+    <span>C <b>${fmtPx(hb.c, dec)}</b></span>
+    <span style="color:var(--amber)">EMA20 ${fmtPx(hb.ema20, dec)}</span>
+    <span style="color:var(--cyan)">EMA50 ${fmtPx(hb.ema50, dec)}</span>
+  `;
+
+  if (hoverIdx >= 0 && hoverIdx < bars.length) {
+    const hx = xOf(hoverIdx);
+    ctx.save();
+    ctx.strokeStyle = "rgba(255,255,255,0.28)";
+    ctx.setLineDash([3, 3]);
+    ctx.beginPath(); ctx.moveTo(hx, padT); ctx.lineTo(hx, H - padB); ctx.stroke();
+    if (hoverY >= padT && hoverY <= H - padB) {
+      ctx.beginPath(); ctx.moveTo(padL, hoverY); ctx.lineTo(W - padR, hoverY); ctx.stroke();
+      const hp = maxP - ((hoverY - padT) / plotH) * (maxP - minP);
+      ctx.fillStyle = "#2c3650";
+      ctx.fillRect(W - padR + 2, hoverY - 8, padR - 4, 16);
+      ctx.fillStyle = "#fff";
+      ctx.fillText(fmtPx(hp, dec), W - padR + 6, hoverY + 4);
+    }
+    ctx.restore();
+  }
+}
+
+$("chartCanvas").addEventListener("mousemove", (e) => {
+  if (!lastData || !lastData.candles) return;
+  const rect = e.target.getBoundingClientRect();
+  const x = e.clientX - rect.left;
+  hoverY = e.clientY - rect.top;
+  const padL = 12, padR = 72;
+  const plotW = rect.width - padL - padR;
+  const i = Math.floor(((x - padL) / plotW) * lastData.candles.length);
+  hoverIdx = (i >= 0 && i < lastData.candles.length) ? i : -1;
+  drawChart();
+});
+$("chartCanvas").addEventListener("mouseleave", () => { hoverIdx = -1; hoverY = -1; drawChart(); });
+window.addEventListener("resize", drawChart);
+
+$("tfGroup").addEventListener("click", (e) => {
+  const btn = e.target.closest(".tf-btn");
+  if (!btn) return;
+  document.querySelectorAll(".tf-btn").forEach((b) => b.classList.remove("active"));
+  btn.classList.add("active");
+  curBar = btn.dataset.bar;
+  fetchDetail();
+});
+$("btnRefresh").addEventListener("click", () => {
+  fetchOverview();
+  fetchDetail();
+});
+$("srFilter").addEventListener("click", (e) => {
+  const btn = e.target.closest("button");
+  if (!btn) return;
+  document.querySelectorAll("#srFilter button").forEach((b) => b.classList.remove("active"));
+  btn.classList.add("active");
+  srMode = btn.dataset.mode;
+  if (lastData) renderDetail(lastData);
+});
+
+fetchOverview();
+fetchDetail();
+setInterval(fetchDetail, 5000);
+setInterval(fetchOverview, 15000);
+</script>
+</body>
+</html>

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import datetime as dt
 import json
 import os
@@ -19,8 +20,65 @@ from typing import Any
 import multi_liq
 
 BASE_DIR = Path(__file__).resolve().parent
-ALLOWED_INSTS = ("BTC-USDT-SWAP", "BTC-USD-SWAP", "ETH-USDT-SWAP", "SOL-USDT-SWAP")
+CRYPTO_INSTS = ("BTC-USDT-SWAP", "BTC-USD-SWAP", "ETH-USDT-SWAP", "SOL-USDT-SWAP")
+TRADFI_INSTS = ("XAU-USDT-SWAP", "SOXL-USDT-SWAP", "QQQ-USDT-SWAP", "TSLA-USDT-SWAP")
+ALLOWED_INSTS = CRYPTO_INSTS + TRADFI_INSTS
 ALLOWED_BARS = ("5m", "15m", "1H", "4H")
+
+TRADFI_PROFILES: dict[str, dict[str, Any]] = {
+    "XAU-USDT-SWAP": {
+        "name": "黄金 Gold",
+        "short": "XAU",
+        "tag": "贵金属 · 稳健趋势",
+        "decimals": 1,
+        "merge_pct": 0.0020,
+        "bounce_tp_pct": 1.0,
+        "bounce_sl_pct": 0.9,
+        "grid_step_pct": 0.25,
+        "grid_sl_pct": 1.2,
+        "trail_pct": 1.5,
+        "note": "黄金波动稳、趋势连贯；强位反弹吃 0.8%~1.2%，1-2-3-6 间距 0.25%，美盘开盘(20:30/21:30)与 CPI/非农时段防假插针。",
+    },
+    "SOXL-USDT-SWAP": {
+        "name": "SOXL 3x半导体",
+        "short": "SOXL",
+        "tag": "3x 杠杆ETF · 高波动",
+        "decimals": 2,
+        "merge_pct": 0.0060,
+        "bounce_tp_pct": 3.0,
+        "bounce_sl_pct": 3.0,
+        "grid_step_pct": 1.0,
+        "grid_sl_pct": 4.5,
+        "trail_pct": 5.0,
+        "note": "自带 3 倍杠杆，1H 振幅是 BTC 的 2.5 倍！止损必须放宽到 3%，1-2-3-6 间距 1.0%，仓位降为常规 1/3；财报/数据前绝不隔夜挂接针单。",
+    },
+    "QQQ-USDT-SWAP": {
+        "name": "QQQ 纳指100",
+        "short": "QQQ",
+        "tag": "美股指数 · 稳健",
+        "decimals": 2,
+        "merge_pct": 0.0020,
+        "bounce_tp_pct": 1.0,
+        "bounce_sl_pct": 1.0,
+        "grid_step_pct": 0.30,
+        "grid_sl_pct": 1.4,
+        "trail_pct": 1.8,
+        "note": "纳指大盘流动性最厚，强位支撑阻力极规整；适合美股开盘 15 分钟后盯 3×5m 破位或强位 1% 快反，1-2-3-6 间距 0.30%。",
+    },
+    "TSLA-USDT-SWAP": {
+        "name": "Tesla 特斯拉",
+        "short": "TSLA",
+        "tag": "科技股 · 高弹性",
+        "decimals": 2,
+        "merge_pct": 0.0045,
+        "bounce_tp_pct": 2.2,
+        "bounce_sl_pct": 2.0,
+        "grid_step_pct": 0.65,
+        "grid_sl_pct": 3.0,
+        "trail_pct": 3.5,
+        "note": "特斯拉日内情绪弹性大、常走单边波段；强位反弹吃 1.8%~2.5%，1-2-3-6 间距 0.65%，破位 3×5m 后爆发力强，忌逆势扛单。",
+    },
+}
 
 # Simple in-memory TTL cache to avoid hammering OKX REST
 _CACHE_LOCK = threading.Lock()
@@ -274,7 +332,10 @@ def build_snapshot(inst_id: str, bar: str) -> dict[str, Any]:
         for p in p_lo_c[-3:]:
             candidates.append({"price": p, "weight": 1.2, "label": f"{bar}短线低点"})
 
-    all_levels = cluster_levels(candidates, last_px, merge_pct=0.0025)
+    profile = TRADFI_PROFILES.get(inst_id)
+    is_tradfi = profile is not None
+    merge_pct = float(profile["merge_pct"]) if profile else 0.0025
+    all_levels = cluster_levels(candidates, last_px, merge_pct=merge_pct)
     resistances = sorted([x for x in all_levels if x["kind"] == "resistance"], key=lambda x: x["price"])[:12]
     supports = sorted([x for x in all_levels if x["kind"] == "support"], key=lambda x: -x["price"])[:12]
 
@@ -333,32 +394,83 @@ def build_snapshot(inst_id: str, bar: str) -> dict[str, Any]:
         action_hint = "1:1小仓双向高抛低吸，等放量突破强压或跌破强撑再切大仓"
         flip_px = round(e50_1h, 2 if last_px >= 100 else 4)
 
-    # Liquidation stream (5-exchange aggregated: BN + OKX + BYB + GATE + HTX)
-    liq_raw = fetch_okx(
-        f"/api/v5/public/liquidation-orders?instType=SWAP&uly={uly}&state=filled&limit=100", ttl=8.0
-    ).get("data", [])
-    details = liq_raw[0].get("details", []) if liq_raw else []
-    is_usd_swap = inst_id.endswith("-USD-SWAP")
-    ct_mult = 100.0 if is_usd_swap else (0.01 if inst_id.startswith("BTC") else (0.1 if inst_id.startswith("ETH") else 1.0))
-    coin = inst_id.split("-")[0].upper()
+    # Liquidation stream & orderbook walls (5-exchange for crypto; OKX-only/lightweight for TradFi)
+    if is_tradfi:
+        liq_summary = {
+            "status": "美股/贵金属标的 · 以关键位结构与开盘流动性主导",
+            "code": "calm",
+            "m5": {"long": 0, "short": 0},
+            "m15": {"long": 0, "short": 0},
+            "h1": {"long": 0, "short": 0},
+            "whales_h1": 0,
+            "max_single_h1": 0,
+            "feeds": {},
+            "ex_h1": {},
+            "recent": [],
+        }
+        walls_summary = {"asks": [], "bids": [], "exchanges": []}
+    else:
+        liq_raw = fetch_okx(
+            f"/api/v5/public/liquidation-orders?instType=SWAP&uly={uly}&state=filled&limit=100", ttl=8.0
+        ).get("data", [])
+        details = liq_raw[0].get("details", []) if liq_raw else []
+        is_usd_swap = inst_id.endswith("-USD-SWAP")
+        ct_mult = 100.0 if is_usd_swap else (0.01 if inst_id.startswith("BTC") else (0.1 if inst_id.startswith("ETH") else 1.0))
+        coin = inst_id.split("-")[0].upper()
 
-    okx_rows = []
-    for d in details:
-        ts_ms = int(d["ts"])
-        px_l = float(d["bkPx"])
-        sz_l = float(d["sz"])
-        usd = sz_l * ct_mult if is_usd_swap else sz_l * ct_mult * px_l
-        side = d.get("posSide", "")
-        if side in ("long", "short"):
-            okx_rows.append({"ts_ms": ts_ms, "side": side, "price": px_l, "usd": usd})
-    multi_liq.AGGREGATOR.ingest_okx(coin, okx_rows)
-    liq_summary = multi_liq.AGGREGATOR.get_summary(coin)
-    walls_summary = multi_liq.fetch_orderbook_walls(coin, last_px, ttl=10.0)
+        okx_rows = []
+        for d in details:
+            ts_ms = int(d["ts"])
+            px_l = float(d["bkPx"])
+            sz_l = float(d["sz"])
+            usd = sz_l * ct_mult if is_usd_swap else sz_l * ct_mult * px_l
+            side = d.get("posSide", "")
+            if side in ("long", "short"):
+                okx_rows.append({"ts_ms": ts_ms, "side": side, "price": px_l, "usd": usd})
+        multi_liq.AGGREGATOR.ingest_okx(coin, okx_rows)
+        liq_summary = multi_liq.AGGREGATOR.get_summary(coin)
+        walls_summary = multi_liq.fetch_orderbook_walls(coin, last_px, ttl=10.0)
+
+    # Pre-compute 1-2-3-6 scale-in plans for the nearest strong resistance & support (TradFi)
+    scale_plan = None
+    if profile:
+        dec = int(profile["decimals"])
+        step = float(profile["grid_step_pct"]) / 100.0
+        sl_off = float(profile["grid_sl_pct"]) / 100.0
+        tp_off = float(profile["bounce_tp_pct"]) / 100.0
+        strong_res = next((x for x in resistances if x["strength"] == "strong"), resistances[0] if resistances else None)
+        strong_sup = next((x for x in supports if x["strength"] == "strong"), supports[0] if supports else None)
+
+        def _make_grid(lv: dict[str, Any] | None, is_short: bool) -> dict[str, Any] | None:
+            if not lv:
+                return None
+            base = float(lv["price"])
+            sgn = 1.0 if is_short else -1.0
+            entries = [round(base * (1.0 + sgn * step * k), dec) for k in range(4)]
+            avg_full = round((entries[0] * 1 + entries[1] * 2 + entries[2] * 3 + entries[3] * 6) / 12.0, dec)
+            sl_px = round(base * (1.0 + sgn * sl_off), dec)
+            tp_px = round(avg_full * (1.0 - sgn * tp_off), dec)
+            return {
+                "anchor": round(base, dec),
+                "label": "/".join(lv["labels"][:2]),
+                "entries": entries,
+                "weights": [1, 2, 3, 6],
+                "avg_full": avg_full,
+                "sl": sl_px,
+                "tp": tp_px,
+            }
+
+        scale_plan = {
+            "short_at_res": _make_grid(strong_res, True),
+            "long_at_sup": _make_grid(strong_sup, False),
+        }
 
     return {
         "updated_at": dt.datetime.now().strftime("%H:%M:%S"),
         "instId": inst_id,
         "bar": bar,
+        "profile": profile,
+        "scale_plan": scale_plan,
         "ticker": {
             "last": last_px,
             "chg24_pct": round(chg24, 2),
@@ -393,8 +505,41 @@ def build_snapshot(inst_id: str, bar: str) -> dict[str, Any]:
     }
 
 
+def build_tradfi_overview() -> dict[str, Any]:
+    """Fetch compact 4-card overview for Gold, SOXL, QQQ, TSLA in parallel."""
+    def _one(iid: str) -> dict[str, Any]:
+        snap = build_snapshot(iid, "15m")
+        s_res = next((x for x in snap["resistances"] if x["strength"] == "strong"), snap["resistances"][0] if snap["resistances"] else None)
+        s_sup = next((x for x in snap["supports"] if x["strength"] == "strong"), snap["supports"][0] if snap["supports"] else None)
+        f5 = (snap.get("three_bar") or {}).get("frames", {}).get("5m", {})
+        return {
+            "instId": iid,
+            "profile": snap.get("profile"),
+            "last": snap["ticker"]["last"],
+            "chg24_pct": snap["ticker"]["chg24_pct"],
+            "bias": snap["rhythm"]["bias"],
+            "bias_code": snap["rhythm"]["bias_code"],
+            "atr_1h_pct": snap["rhythm"]["atr_1h_pct"],
+            "rsi_1h": snap["rhythm"]["rsi_1h"],
+            "near_res": {"price": s_res["price"], "dist_pct": s_res["dist_pct"], "label": s_res["labels"][0]} if s_res else None,
+            "near_sup": {"price": s_sup["price"], "dist_pct": s_sup["dist_pct"], "label": s_sup["labels"][0]} if s_sup else None,
+            "tb5m": f5,
+        }
+
+    items: list[dict[str, Any]] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+        futs = [ex.submit(_one, iid) for iid in TRADFI_INSTS]
+        for f in futs:
+            try:
+                items.append(f.result(timeout=12))
+            except Exception:
+                pass
+    return {"updated_at": dt.datetime.now().strftime("%H:%M:%S"), "items": items}
+
+
 def create_server(host: str, port: int) -> ThreadingHTTPServer:
     html_path = BASE_DIR / "radar.html"
+    tradfi_html_path = BASE_DIR / "tradfi.html"
 
     class Handler(BaseHTTPRequestHandler):
         def _send_json(self, obj: dict[str, Any], status: int = HTTPStatus.OK) -> None:
@@ -435,6 +580,21 @@ def create_server(host: str, port: int) -> ThreadingHTTPServer:
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
+                return
+            if parsed.path in ("/tradfi", "/tradfi.html"):
+                body = tradfi_html_path.read_bytes()
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if parsed.path == "/api/tradfi-overview":
+                try:
+                    self._send_json(build_tradfi_overview())
+                except Exception as exc:
+                    self._send_json({"error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
                 return
             if parsed.path == "/api/radar":
                 qs = urllib.parse.parse_qs(parsed.query)
