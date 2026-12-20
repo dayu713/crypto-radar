@@ -454,9 +454,10 @@
             <span style="color:var(--muted);font-size:12px;">多空切换线: <b id="flipPx" style="color:var(--amber);cursor:pointer;" title="点击复制">--</b></span>
           </div>
           <div class="hint-box" id="actionHint">正在加载实时行情结构...</div>
-          <div class="mini-grid">
+          <div class="mini-grid" style="grid-template-columns:repeat(4,1fr);">
             <div class="mini-stat"><div class="k">4H RSI(14)</div><div class="v" id="rsi4h">--</div></div>
             <div class="mini-stat"><div class="k">1H RSI(14)</div><div class="v" id="rsi1h">--</div></div>
+            <div class="mini-stat"><div class="k">1H ADX(14)</div><div class="v" id="adx1h">--</div></div>
             <div class="mini-stat"><div class="k">1H ATR 波动</div><div class="v" id="atr1h">--</div></div>
           </div>
         </div>
@@ -597,6 +598,10 @@ function renderAll(d) {
   $("actionHint").textContent = rh.action_hint;
   $("rsi4h").textContent = rh.rsi_4h;
   $("rsi1h").textContent = rh.rsi_1h;
+  if ($("adx1h") && rh.adx_1h != null) {
+    const okB = rh.adx_1h < 25;
+    $("adx1h").innerHTML = `<span class="${okB ? "up" : "dn"}">${rh.adx_1h}</span> <span style="font-size:10px;font-weight:500;color:${okB ? "var(--green)" : "var(--amber)"}">${okB ? "可反弹" : "强单边"}</span>`;
+  }
   $("atr1h").textContent = `${rh.atr_1h} (${rh.atr_1h_pct}%)`;
 
   // 3-bar confirmation lamps

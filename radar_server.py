@@ -143,6 +143,41 @@ def calc_atr(bars: list[dict[str, float]], n: int = 14) -> float:
     return a
 
 
+def calc_adx(bars: list[dict[str, float]], n: int = 14) -> float:
+    if len(bars) < n * 2 + 2:
+        return 20.0
+    tr_l, pdm_l, mdm_l = [0.0], [0.0], [0.0]
+    for i in range(1, len(bars)):
+        h, l, pc = bars[i]["h"], bars[i]["l"], bars[i - 1]["c"]
+        ph, pl = bars[i - 1]["h"], bars[i - 1]["l"]
+        tr = max(h - l, abs(h - pc), abs(l - pc))
+        up = h - ph
+        dn = pl - l
+        pdm = up if (up > dn and up > 0) else 0.0
+        mdm = dn if (dn > up and dn > 0) else 0.0
+        tr_l.append(tr)
+        pdm_l.append(pdm)
+        mdm_l.append(mdm)
+    atr_s = sum(tr_l[1 : n + 1])
+    pdm_s = sum(pdm_l[1 : n + 1])
+    mdm_s = sum(mdm_l[1 : n + 1])
+    dxs = []
+    adx_val = 20.0
+    for i in range(n + 1, len(bars)):
+        atr_s = atr_s - atr_s / n + tr_l[i]
+        pdm_s = pdm_s - pdm_s / n + pdm_l[i]
+        mdm_s = mdm_s - mdm_s / n + mdm_l[i]
+        pdi = 100.0 * pdm_s / atr_s if atr_s > 0 else 0.0
+        mdi = 100.0 * mdm_s / atr_s if atr_s > 0 else 0.0
+        dx = 100.0 * abs(pdi - mdi) / (pdi + mdi) if (pdi + mdi) > 0 else 0.0
+        dxs.append(dx)
+        if len(dxs) == n:
+            adx_val = sum(dxs) / n
+        elif len(dxs) > n:
+            adx_val = (adx_val * (n - 1) + dx) / n
+    return round(adx_val, 1)
+
+
 def parse_candles(raw_rows: list[list[str]]) -> list[dict[str, float]]:
     # OKX returns newest first; reverse to ascending chronological order
     out = []
@@ -287,6 +322,7 @@ def build_snapshot(inst_id: str, bar: str) -> dict[str, Any]:
     rsi_4h = calc_rsi(c4h, 14)
     atr_1h = calc_atr(bars_1h, 14)
     atr_chart = calc_atr(chart_bars, 14)
+    adx_1h = calc_adx(bars_1h, 14)
 
     # Gather multi-timeframe S/R candidates using CLOSED bars only (exclude current forming bar
     # so live breakouts/breakdowns don't drag the S/R line along with the price!)
@@ -503,6 +539,8 @@ def build_snapshot(inst_id: str, bar: str) -> dict[str, Any]:
             "atr_1h": round(atr_1h, 2 if last_px >= 100 else 4),
             "atr_1h_pct": round(atr_1h / last_px * 100.0, 2) if last_px else 0.0,
             "atr_chart": round(atr_chart, 2 if last_px >= 100 else 4),
+            "adx_1h": adx_1h,
+            "adx_ok_bounce": adx_1h < 25.0,
             "e20_1h": round(e20_1h, 2 if last_px >= 100 else 4),
             "e50_1h": round(e50_1h, 2 if last_px >= 100 else 4),
             "e20_4h": round(e20_4h, 2 if last_px >= 100 else 4),

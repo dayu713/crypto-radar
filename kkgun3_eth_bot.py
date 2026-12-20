@@ -317,6 +317,7 @@ def run_once(
     bars_5m = radar_server.parse_candles(raw_5m)
     last_px = float(snap["ticker"]["last"])
     bias_code = snap["rhythm"]["bias_code"]  # 'bull' | 'bear' | 'range'
+    adx_1h = float(snap["rhythm"].get("adx_1h", 20.0))
 
     st = load_state(state_file)
     events_this_tick: list[str] = []
@@ -554,6 +555,9 @@ def run_once(
 
                 decay = {0: 1.0, 1: 0.5, 2: 0.25}[touch_cnt]
                 with_trend = (ps == "short" and bias_code == "bear") or (ps == "long" and bias_code == "bull") or (bias_code == "range")
+                # ADX >= 25 filter: skip counter-trend bounce grids during strong directional trends!
+                if adx_1h >= 25.0 and not with_trend:
+                    continue
                 trend_mult = 1.0 if with_trend else 0.5
                 mart_used = bool(st.get("martingale_armed") and st.get("last_sl_zone") != zb)
                 mart_mult = 2.0 if mart_used else 1.0
