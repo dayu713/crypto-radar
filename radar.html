@@ -489,6 +489,33 @@
 
       <div class="card">
         <div class="card-hd">
+          <span>期权 Gamma 墙 (Deribit)</span>
+          <span class="sub" id="optMeta">加载中...</span>
+        </div>
+        <div class="rhythm-body" id="optBody" style="gap:8px;">
+          <div class="mini-grid">
+            <div class="mini-stat" style="cursor:pointer;" id="optCallBox" title="点击复制 Call Wall">
+              <div class="k">Call Wall (压制)</div>
+              <div class="v dn" id="optCall">--</div>
+              <div style="font-size:10.5px;color:var(--muted);" id="optCallSub">--</div>
+            </div>
+            <div class="mini-stat" style="cursor:pointer;" id="optPutBox" title="点击复制 Put Wall">
+              <div class="k">Put Wall (托盘)</div>
+              <div class="v up" id="optPut">--</div>
+              <div style="font-size:10.5px;color:var(--muted);" id="optPutSub">--</div>
+            </div>
+            <div class="mini-stat" style="cursor:pointer;" id="optMpBox" title="点击复制 Max Pain">
+              <div class="k">最大痛点 MaxPain</div>
+              <div class="v" style="color:var(--amber);" id="optMp">--</div>
+              <div style="font-size:10.5px;color:var(--muted);" id="optMpSub">--</div>
+            </div>
+          </div>
+          <div style="font-size:11px;color:var(--muted);line-height:1.5;" id="optTopList"></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-hd">
           <span>全网大额挂单墙 <span class="feed-strip" id="wallFeeds"></span></span>
           <span class="sub">点击价位复制</span>
         </div>
@@ -670,6 +697,36 @@ function renderAll(d) {
       `;
       tb.appendChild(tr);
     });
+  }
+
+  // Deribit Options Wall
+  const opt = d.options;
+  if (opt) {
+    $("optMeta").textContent = `${opt.expiry} 交割 (${opt.days_left}天后 · OI ${fmtUsd(opt.tot_oi_usd)})`;
+    if (opt.call_wall) {
+      $("optCall").textContent = fmtPx(opt.call_wall.strike);
+      $("optCallSub").textContent = `${opt.call_wall.oi} ${opt.coin} (${opt.call_wall.dist_pct >= 0 ? "+" : ""}${opt.call_wall.dist_pct}%)`;
+      $("optCallBox").onclick = () => copyPrice(opt.call_wall.strike);
+    } else { $("optCall").textContent = "--"; $("optCallSub").textContent = "--"; }
+    if (opt.put_wall) {
+      $("optPut").textContent = fmtPx(opt.put_wall.strike);
+      $("optPutSub").textContent = `${opt.put_wall.oi} ${opt.coin} (${opt.put_wall.dist_pct >= 0 ? "+" : ""}${opt.put_wall.dist_pct}%)`;
+      $("optPutBox").onclick = () => copyPrice(opt.put_wall.strike);
+    } else { $("optPut").textContent = "--"; $("optPutSub").textContent = "--"; }
+    if (opt.max_pain) {
+      $("optMp").textContent = fmtPx(opt.max_pain.strike);
+      $("optMpSub").textContent = `距现价 ${opt.max_pain.dist_pct >= 0 ? "+" : ""}${opt.max_pain.dist_pct}%`;
+      $("optMpBox").onclick = () => copyPrice(opt.max_pain.strike);
+    }
+    const cStr = (opt.top_calls || []).map((x) => `<span class="dn">${fmtPx(x.strike)}</span>(${Math.round(x.oi)})`).join(" · ");
+    const pStr = (opt.top_puts || []).map((x) => `<span class="up">${fmtPx(x.strike)}</span>(${Math.round(x.oi)})`).join(" · ");
+    $("optTopList").innerHTML = `<div>近价 Call 墙: ${cStr || "--"}</div><div>近价 Put 墙: ${pStr || "--"}</div>`;
+  } else {
+    $("optMeta").textContent = "仅支持 BTC / ETH";
+    $("optCall").textContent = "--"; $("optCallSub").textContent = "--";
+    $("optPut").textContent = "--"; $("optPutSub").textContent = "--";
+    $("optMp").textContent = "--"; $("optMpSub").textContent = "--";
+    $("optTopList").textContent = "SOL 暂无 Deribit 主流期权持仓数据";
   }
 
   // Order book walls

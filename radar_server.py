@@ -335,6 +335,18 @@ def build_snapshot(inst_id: str, bar: str) -> dict[str, Any]:
     profile = TRADFI_PROFILES.get(inst_id)
     is_tradfi = profile is not None
     merge_pct = float(profile["merge_pct"]) if profile else 0.0025
+
+    # Deribit Options Call Wall / Put Wall (confluences automatically with S/R levels!)
+    coin = inst_id.split("-")[0].upper()
+    options_summary = None if is_tradfi else multi_liq.fetch_options_wall(coin, last_px, ttl=120.0)
+    if options_summary:
+        cw = options_summary.get("call_wall")
+        pw = options_summary.get("put_wall")
+        if cw:
+            candidates.append({"price": float(cw["strike"]), "weight": 4.2, "label": f"期权Call墙({options_summary['expiry']})"})
+        if pw:
+            candidates.append({"price": float(pw["strike"]), "weight": 4.2, "label": f"期权Put墙({options_summary['expiry']})"})
+
     all_levels = cluster_levels(candidates, last_px, merge_pct=merge_pct)
     resistances = sorted([x for x in all_levels if x["kind"] == "resistance"], key=lambda x: x["price"])[:12]
     supports = sorted([x for x in all_levels if x["kind"] == "support"], key=lambda x: -x["price"])[:12]
@@ -502,6 +514,7 @@ def build_snapshot(inst_id: str, bar: str) -> dict[str, Any]:
         "candles": chart_bars[-90:],
         "liquidations": liq_summary,
         "walls": walls_summary,
+        "options": options_summary,
     }
 
 

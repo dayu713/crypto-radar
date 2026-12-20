@@ -599,3 +599,112 @@ def fetch_orderbook_walls(coin: str, last_px: float, ttl: float = 10.0) -> dict[
     with _WALL_CACHE_LOCK:
         _WALL_CACHE[coin] = (now, result)
     return result
+
+
+_OPT_CACHE_LOCK = threading.Lock()
+_OPT_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+
+
+def fetch_options_wall(coin: str, last_px: float, ttl: float = 120.0) -> dict[str, Any] | None:
+    """Fetch Deribit public option OI and compute near-spot Call Wall, Put Wall, and Max Pain."""
+    coin = coin.upper()
+    if coin not in ("BTC", "ETH"):
+        return None
+    now = time.time()
+    with _OPT_CACHE_LOCK:
+        hit = _OPT_CACHE.get(coin)
+        if hit and (now - hit[0]) < ttl:
+            return hit[1]
+
+    try:
+        url = f"https://www.deribit.com/api/v2/public/get_book_summary_by_currency?currency={coin}&kind=option"
+        raw = _http_get_json(url, timeout=8.0).get("result") or []
+    except Exception:
+        with _OPT_CACHE_LOCK:
+            hit = _OPT_CACHE.get(coin)
+            return hit[1] if hit else None
+
+    by_exp: dict[str, dict[str, Any]] = {}
+    for item in raw:
+        oi = float(item.get("open_interest") or 0.0)
+        if oi <= 0:
+            continue
+        parts = (item.get("instrument_name") or "").split("-")
+        if len(parts) != 4:
+            continue
+        _, exp_s, strike_s, cp = parts
+        try:
+            strike = float(strike_s)
+        except ValueError:
+            continue
+        bucket = by_exp.setdefault(exp_s, {"tot_oi": 0.0, "calls": {}, "puts": {}})
+        bucket["tot_oi"] += oi
+        if cp == "C":
+            bucket["calls"][strike] = bucket["calls"].get(strike, 0.0) + oi
+        elif cp == "P":
+            bucket["puts"][strike] = bucket["puts"].get(strike, 0.0) + oi
+
+    now_utc = dt.datetime.now(dt.timezone.utc)
+    upcoming: list[tuple[float, str, dict[str, Any]]] = []
+    for exp_s, info in by_exp.items():
+        try:
+            ed = dt.datetime.strptime(exp_s, "%d%b%y").replace(hour=8, tzinfo=dt.timezone.utc)
+        except Exception:
+            continue
+        days = (ed - now_utc).total_seconds() / 86400.0
+        if days > 0.05:
+            upcoming.append((days, exp_s, info))
+    if not upcoming:
+        return None
+
+    # Pick the largest-OI major expiry within the next 10 days (automatically selects Friday/Monthly/Quarterly)
+    near_10d = [x for x in upcoming if x[0] <= 10.5]
+    chosen = max(near_10d, key=lambda x: x[2]["tot_oi"]) if near_10d else sorted(upcoming, key=lambda x: x[0])[0]
+    days_left, exp_s, info = chosen
+
+    # Actionable near-spot Call Wall ([0.99x, 1.18x] spot) & Put Wall ([0.82x, 1.01x] spot)
+    near_calls = [(k, v) for k, v in info["calls"].items() if last_px * 0.99 <= k <= last_px * 1.18]
+    near_puts = [(k, v) for k, v in info["puts"].items() if last_px * 0.82 <= k <= last_px * 1.01]
+    if not near_calls:
+        near_calls = [(k, v) for k, v in info["calls"].items() if k >= last_px * 0.99]
+    if not near_puts:
+        near_puts = [(k, v) for k, v in info["puts"].items() if k <= last_px * 1.01]
+
+    top_calls_raw = sorted(near_calls, key=lambda x: -x[1])[:3]
+    top_puts_raw = sorted(near_puts, key=lambda x: -x[1])[:3]
+
+    def _fmt_strike(pair: tuple[float, float]) -> dict[str, Any]:
+        k, oi = pair
+        return {
+            "strike": k,
+            "oi": round(oi, 1),
+            "usd": round(oi * last_px),
+            "dist_pct": round((k - last_px) / last_px * 100.0, 2) if last_px > 0 else 0.0,
+        }
+
+    # Max Pain across all strikes of the chosen expiry
+    all_strikes = sorted(set(info["calls"].keys()) | set(info["puts"].keys()))
+    mp_strike = min(
+        all_strikes,
+        key=lambda s: sum(max(0.0, s - k) * oi for k, oi in info["calls"].items())
+        + sum(max(0.0, k - s) * oi for k, oi in info["puts"].items()),
+    ) if all_strikes else last_px
+
+    res = {
+        "coin": coin,
+        "expiry": exp_s,
+        "days_left": round(days_left, 1),
+        "tot_oi_ccy": round(info["tot_oi"]),
+        "tot_oi_usd": round(info["tot_oi"] * last_px),
+        "call_wall": _fmt_strike(top_calls_raw[0]) if top_calls_raw else None,
+        "put_wall": _fmt_strike(top_puts_raw[0]) if top_puts_raw else None,
+        "max_pain": {
+            "strike": mp_strike,
+            "dist_pct": round((mp_strike - last_px) / last_px * 100.0, 2) if last_px > 0 else 0.0,
+        },
+        "top_calls": [_fmt_strike(x) for x in top_calls_raw],
+        "top_puts": [_fmt_strike(x) for x in top_puts_raw],
+    }
+    with _OPT_CACHE_LOCK:
+        _OPT_CACHE[coin] = (now, res)
+    return res
