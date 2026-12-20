@@ -389,7 +389,11 @@
       <div class="card">
         <div class="card-hd">
           <span>实时 K 线 + 动态支撑阻力位 <span class="sub" id="chartTitle">(15m · 虚线为多周期关键位)</span></span>
-          <span class="sub">鼠标悬停查看精确价差 · 右侧点击价位可复制挂单</span>
+          <div class="sr-filter" id="slFilter" title="在K线图上标注最近强压/强撑外侧止损线">
+            <button data-sl="0.015" class="active">止损 1.5%</button>
+            <button data-sl="0.012">1.2%</button>
+            <button data-sl="0">关</button>
+          </div>
         </div>
         <div class="chart-wrap">
           <div class="chart-legend" id="legend">加载中...</div>
@@ -506,6 +510,7 @@
 let curInst = "BTC-USDT-SWAP";
 let curBar = "15m";
 let srMode = "strong";
+let slPct = 0.015;
 let liqMinUsd = 0;
 let lastData = null;
 let hoverIdx = -1;
@@ -721,8 +726,11 @@ function makeLevelRow(lv, cls) {
   row.className = `lvl-row ${cls} ${lv.strength === "strong" ? "strong" : ""}`;
   row.onclick = () => copyPrice(lv.price);
   const strengthLabel = lv.strength === "strong" ? (cls === "res" ? "强压" : "强撑") : (cls === "res" ? "短压" : "短撑");
+  const slTag = (slPct > 0 && lv.strength === "strong")
+    ? `<span class="tag" style="background:rgba(245,185,66,0.14);color:var(--amber);">止损 ${fmtPx(cls === "res" ? lv.price * (1 + slPct) : lv.price * (1 - slPct))}</span>`
+    : "";
   const tagsHtml = `<span class="tag ${lv.strength === "strong" ? "strong-tag" : ""}">${strengthLabel}</span>` +
-    lv.labels.map((lb) => `<span class="tag">${lb}</span>`).join("");
+    lv.labels.map((lb) => `<span class="tag">${lb}</span>`).join("") + slTag;
   const sign = lv.dist_pts >= 0 ? "+" : "";
   row.innerHTML = `
     <div class="lvl-px ${cls === "res" ? "dn" : "up"}">${fmtPx(lv.price)}</div>
@@ -766,6 +774,23 @@ function drawChart() {
   const srVisible = [...resPool.slice(0, 5), ...supPool.slice(0, 5)]
     .filter((lv) => lv.price >= minP * 0.965 && lv.price <= maxP * 1.035);
   srVisible.forEach((lv) => { minP = Math.min(minP, lv.price); maxP = Math.max(maxP, lv.price); });
+
+  // Compute nearest resistance & support stop-loss lines (outside major S/R by slPct)
+  const slLines = [];
+  if (slPct > 0) {
+    const nearRes = srVisible.filter((lv) => lv.kind === "resistance").sort((a, b) => a.price - b.price)[0];
+    const nearSup = srVisible.filter((lv) => lv.kind === "support").sort((a, b) => b.price - a.price)[0];
+    if (nearRes) {
+      const p = nearRes.price * (1 + slPct);
+      slLines.push({ price: p, kind: "res", ref: nearRes.price, label: `强压止损 +${(slPct * 100).toFixed(1)}%` });
+    }
+    if (nearSup) {
+      const p = nearSup.price * (1 - slPct);
+      slLines.push({ price: p, kind: "sup", ref: nearSup.price, label: `强撑止损 -${(slPct * 100).toFixed(1)}%` });
+    }
+    slLines.forEach((s) => { minP = Math.min(minP, s.price); maxP = Math.max(maxP, s.price); });
+  }
+
   const padP = (maxP - minP) * 0.08 || lastPx * 0.005;
   minP -= padP; maxP += padP;
 
@@ -809,6 +834,27 @@ function drawChart() {
     // Inline small tag on left
     ctx.fillStyle = isRes ? "rgba(234,57,67,0.9)" : "rgba(22,199,132,0.9)";
     ctx.fillText(`${lv.labels[0] || ""}`, padL + 4, y - 3);
+  });
+
+  // Stop-loss lines outside nearest resistance & support
+  slLines.forEach((s) => {
+    const y = yOf(s.price);
+    ctx.save();
+    ctx.strokeStyle = "rgba(245,185,66,0.92)";
+    ctx.lineWidth = 1.2;
+    ctx.setLineDash([2, 3]);
+    ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(W - padR, y); ctx.stroke();
+    ctx.restore();
+
+    // Right amber price badge
+    ctx.fillStyle = "#b45309";
+    ctx.fillRect(W - padR + 2, y - 8, padR - 4, 16);
+    ctx.fillStyle = "#fef3c7";
+    ctx.fillText(fmtPx(s.price), W - padR + 6, y + 4);
+
+    // Inline tag on left
+    ctx.fillStyle = "#f5b942";
+    ctx.fillText(`⛔ ${s.label} (${fmtPx(s.price)})`, padL + 4, y - 3);
   });
 
   // EMA20 & EMA50 curves
@@ -927,6 +973,14 @@ $("srFilter").addEventListener("click", (e) => {
   document.querySelectorAll("#srFilter button").forEach((b) => b.classList.remove("active"));
   btn.classList.add("active");
   srMode = btn.dataset.mode;
+  if (lastData) renderAll(lastData);
+});
+$("slFilter").addEventListener("click", (e) => {
+  const btn = e.target.closest("button");
+  if (!btn) return;
+  document.querySelectorAll("#slFilter button").forEach((b) => b.classList.remove("active"));
+  btn.classList.add("active");
+  slPct = Number(btn.dataset.sl || 0);
   if (lastData) renderAll(lastData);
 });
 $("liqFilter").addEventListener("click", (e) => {
