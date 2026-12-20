@@ -906,52 +906,6 @@ $("chartCanvas").addEventListener("mousemove", (e) => {
   const plotW = rect.width - padL - padR;
   const i = Math.floor(((x - padL) / plotW) * lastData.candles.length);
   hoverIdx = (i >= 0 && i < lastData.candles.length) ? i : -1;
-  // Order book walls
-  const wl = d.walls;
-  if (wl) {
-    const wf = $("wallFeeds");
-    if (wf && wl.ex_ok) {
-      wf.innerHTML = ["BN", "OKX", "BYB", "GATE"].map((k) => {
-        const ok = wl.ex_ok[k];
-        return `<span class="feed-pill ${ok ? "on" : ""}">${k}</span>`;
-      }).join("");
-    }
-    $("wallBidTot").textContent = "买墙 " + fmtUsd(wl.bid_total || 0);
-    $("wallAskTot").textContent = "卖墙 " + fmtUsd(wl.ask_total || 0);
-    const wTot = (wl.bid_total || 0) + (wl.ask_total || 0);
-    const bp = wTot > 0 ? (wl.bid_total / wTot * 100) : 50;
-    $("wallBidBar").style.width = bp.toFixed(1) + "%";
-    $("wallAskBar").style.width = (100 - bp).toFixed(1) + "%";
-
-    const wList = $("wallList");
-    wList.innerHTML = "";
-    const mkWallRow = (item, cls) => {
-      const row = document.createElement("div");
-      row.className = `wall-row ${cls}`;
-      row.onclick = () => copyPrice(item.price);
-      const exHtml = Object.entries(item.ex || {}).slice(0, 3).map(([ex, u]) =>
-        `<span class="ex-badge ex-${ex}">${ex} ${fmtUsd(u)}</span>`
-      ).join("");
-      const sign = item.dist_pct >= 0 ? "+" : "";
-      row.innerHTML = `
-        <div class="wall-fill" style="width:${item.ratio}%"></div>
-        <div class="wall-px ${cls === "ask" ? "dn" : "up"}">${fmtPx(item.price)}</div>
-        <div class="wall-ex">${exHtml}</div>
-        <div class="wall-usd" style="color:${item.usd >= 5e6 ? "var(--amber)" : "var(--text)"}">
-          <div>${fmtUsd(item.usd)}</div>
-          <div style="font-size:10.5px;font-weight:400;color:var(--muted)">${sign}${item.dist_pct}%</div>
-        </div>
-      `;
-      return row;
-    };
-    (wl.asks || []).forEach((it) => wList.appendChild(mkWallRow(it, "ask")));
-    const wDiv = document.createElement("div");
-    wDiv.className = "wall-div";
-    wDiv.textContent = `── 现价 ${fmtPx(tk.last)}（聚合步长 ${wl.step}） ──`;
-    wList.appendChild(wDiv);
-    (wl.bids || []).forEach((it) => wList.appendChild(mkWallRow(it, "bid")));
-  }
-
   drawChart();
 });
 $("chartCanvas").addEventListener("mouseleave", () => { hoverIdx = -1; hoverY = -1; drawChart(); });
