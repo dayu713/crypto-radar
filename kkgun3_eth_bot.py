@@ -188,7 +188,7 @@ def cancel_all_open_orders(client: okx_sl.OkxClient, inst_id: str, apply: bool =
     cancelled = 0
     for i in range(0, len(pending), 20):
         batch = [{"instId": inst_id, "ordId": o["ordId"]} for o in pending[i : i + 20]]
-        client.request("POST", "/api/v5/trade/cancel-batch-orders", body=batch)
+        client.request("POST", "/api/v5/trade/cancel-batch-orders", body_obj=batch)
         cancelled += len(batch)
     return cancelled
 
@@ -216,7 +216,7 @@ def place_batch_limit_orders(
             }
             for o in chunk
         ]
-        res = client.request("POST", "/api/v5/trade/batch-orders", body=payload)
+        res = client.request("POST", "/api/v5/trade/batch-orders", body_obj=payload)
         for row in res.get("data") or []:
             if row.get("sCode") == "0" and row.get("ordId"):
                 ord_ids.append(row["ordId"])
@@ -247,7 +247,7 @@ def place_market_order(
     }
     if reduce_only:
         body["reduceOnly"] = True
-    return client.request("POST", "/api/v5/trade/order", body=body)
+    return client.request("POST", "/api/v5/trade/order", body_obj=body)
 
 
 def close_position_market(
@@ -265,7 +265,7 @@ def ensure_leverage(client: okx_sl.OkxClient, inst_id: str, lever: int = 50, app
     if not apply:
         return
     try:
-        client.request("POST", "/api/v5/account/set-leverage", body={"instId": inst_id, "lever": str(lever), "mgnMode": "cross"})
+        client.request("POST", "/api/v5/account/set-leverage", body_obj={"instId": inst_id, "lever": str(lever), "mgnMode": "cross"})
     except Exception as exc:
         print(f"[Kkgun3V2] set-leverage warning: {exc}", flush=True)
 
