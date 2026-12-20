@@ -277,7 +277,8 @@ def default_cfg() -> dict[str, Any]:
         "lever": 50,
         "major_min_weight": 3.5,
         "approach_pct": 0.0045,       # Deploy 40-order grid when within 0.45% of major level
-        "cancel_away_pct": 0.012,     # Cancel unfilled 0-fill grid if price retreats > 1.2% inside
+        "cancel_away_pct": 0.0065,    # Cancel unfilled 0-fill grid if price retreats > 0.65% inside
+        "max_unfilled_seconds": 3600.0,  # Cancel unfilled 0-fill grid after 1 hour
         "grid_sl_pct": 0.015,         # Uniform hard SL 1.5% outside major level
         "grid_tp_pct": 0.010,         # TP +1.0% from avgPx
         "runner_frac": 0.25,          # Keep 25% runner on with-trend bounce
@@ -372,12 +373,16 @@ def run_once(
                     ps == "long" and last_px > lv * (1.0 + cfg["cancel_away_pct"])
                 )
                 blown_past = (ps == "short" and last_px >= sl_px) or (ps == "long" and last_px <= sl_px)
-                timed_out = (now - float(active.get("created_ts", now))) > 6 * 3600
+                timed_out = (now - float(active.get("created_ts", now))) > float(cfg.get("max_unfilled_seconds", 3600.0))
                 if retreated or blown_past or timed_out:
                     c_cnt = cancel_all_open_orders(client, inst_id, apply=apply)
                     st["active"] = None
                     events_this_tick.append(f"grid_cancelled_unfilled({c_cnt})")
                     _record_event(st, ts_str, "grid_cancelled_unfilled", {"lv": lv, "cancelled": c_cnt})
+                    notify_bark(
+                        "🧹 Kkgun3 已清理未成交挂单",
+                        f"ETH {last_px:.2f} 已远离大位 {lv:.2f}({labels}) 或超时，自动撤单 {c_cnt} 笔，释放槽位等待下次逼近",
+                    )
             elif not active.get("tp1_done"):
                 # Active filled grid: check uniform 1.5% SL from level OR +1.0% TP from avgPx
                 hit_sl = (ps == "short" and last_px >= sl_px) or (ps == "long" and last_px <= sl_px)
@@ -623,6 +628,15 @@ def start_background_bot() -> None:
 
     def _loop() -> None:
         ensure_leverage(client, cfg["inst_id"], lever=cfg["lever"], apply=True)
+        # On startup, clear any orphaned unfilled orders if account has 0 open positions
+        try:
+            _, init_pos = fetch_account_snapshot(client, cfg["inst_id"])
+            if init_pos["long"]["sz"] == 0 and init_pos["short"]["sz"] == 0:
+                cleared = cancel_all_open_orders(client, cfg["inst_id"], apply=True)
+                if cleared > 0:
+                    print(f"[Kkgun3V2] Startup cleared {cleared} orphaned pending orders.", flush=True)
+        except Exception as exc:
+            print(f"[Kkgun3V2] Startup order cleanup warning: {exc}", flush=True)
         print(
             f"[Kkgun3V2] Started ({cfg['mode_name']}, inst={cfg['inst_id']}, lever={cfg['lever']}x, interval={interval}s)",
             flush=True,
