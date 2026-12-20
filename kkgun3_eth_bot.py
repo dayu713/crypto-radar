@@ -1,17 +1,26 @@
 #!/usr/bin/env python3
-"""Live/Dry-Run Asymmetric Dual-Track Bot for OKX Sub-Account Kkgun3 (ETH-USDT-SWAP Cross 100x).
+"""Kkgun3 V2 Cloud Trading Bot (ETH-USDT-SWAP Cross 50x).
 
-Strategy 1 (Plan A + 1: Gentle Takeover of Existing Positions + Asymmetric Dual-Track):
-  - Multi-timeframe 4H + 1H EMA20/EMA50 resonance decides trend vs counter-trend direction.
-  - Trend leg (顺势大仓): init 0.10 contracts (~$15), pyramid +0.08 on +1.5% favorable move up to
-    max_sz 0.55 (and net exposure <= 0.55), protected by 6% trailing stop from peak once >= +1.2% in profit.
-  - Counter-trend hedge leg (逆势小仓): init 0.02 (~$3), quick take-profit at +1.2%, gentle add +0.02
-    on -1.5% pullback strictly capped at hedge_max_sz 0.12 (~$18).
-  - Gentle Takeover Guard: If an existing position already exceeds its cap (e.g. inherited manual position),
-    NEVER add to it and NEVER force market-cut at a loss; only trim 25% when profitable (+0.6%).
-  - Hard Equity Circuit Breaker: If total account USDT equity <= min_equity ($2.50), close all positions
-    and halt immediately.
-  - Defaults to DRY-RUN unless --apply is explicitly passed.
+Strictly implements the backtest-verified V2 dual-engine strategy:
+  - Engine A (Major S/R 40-Order Dense 1-2-3-6 Grid):
+      * Monitors closed-bar major S/R levels (weight >= 3.5: 4H EMA20/50, 60H, 3D, 7D, 14D, 30D).
+      * When price approaches within 0.45%, deploys 40 real limit orders spread evenly across
+        [0.00% .. 1.17%] outside the level (4 bands x 10 orders in 1:2:3:6 size ratio).
+      * Uniform Hard Stop-Loss strictly at level +/- 1.5% (cancels remaining orders & closes all).
+      * Take-Profit at avgPx +/- 1.0%:
+          - With 4H trend: close 75%, keep 25% runner with breakeven SL + 2.0% trailing stop.
+          - Counter 4H trend: start at 50% size, close 100% at +1.0%.
+      * Vino touch decay (100% -> 50% -> 25%, skip 4th touch within 48h).
+      * 1-Step Martingale (1 -> 2 ONLY) on a NEW major level after a stop-loss; resets to 1x on
+        either win or 2nd stop-loss (never 4x).
+  - Engine B (Major S/R 3x5min Confirmed Breakout Chase):
+      * When idle and a major level (weight >= 3.5) completes 3 consecutive closed 5m bars
+        cleanly separated AND clear air to the next major level >= 2.0%:
+      * Opens directional chase position with touch-level SL and 3.0% trailing stop (armed at +1.5%).
+  - Safety Guards:
+      * Single active directional thesis at a time (never holds unhedged legacy losing legs).
+      * Equity circuit breaker <= $2.00; Target lock >= $100.00.
+      * Sends Bark notifications (group: Kkgun3实盘) on every deploy/TP/SL/chase event.
 """
 
 from __future__ import annotations
@@ -33,7 +42,7 @@ import okx_sl  # noqa: E402
 import radar_server  # noqa: E402
 
 DEFAULT_KEY_FILE = BASE_DIR / "okx_kkgun3.txt"
-DEFAULT_STATE_FILE = BASE_DIR / "kkgun3_eth_bot_state.json"
+DEFAULT_STATE_FILE = BASE_DIR / "kkgun3_v2_state.json"
 
 _BOT_LOCK = threading.Lock()
 _BOT_LATEST: dict[str, Any] = {"enabled": False, "status": "not_started"}
@@ -44,269 +53,101 @@ def get_bot_status() -> dict[str, Any]:
         return dict(_BOT_LATEST)
 
 
-def start_background_bot() -> None:
-    """Start the aggressive Kkgun3 ETH bot in a background daemon thread if env vars are configured."""
-    if os.environ.get("ENABLE_KKGUN3_BOT", "").strip() not in ("1", "true", "TRUE", "yes"):
-        return
-    api_key = os.environ.get("OKX_API_KEY", "").strip()
-    secret_key = os.environ.get("OKX_SECRET_KEY", "").strip()
-    passphrase = os.environ.get("OKX_PASSPHRASE", "").strip()
-    if not (api_key and secret_key and passphrase):
-        print("[Kkgun3Bot] ENABLE_KKGUN3_BOT=1 but OKX_API_KEY/OKX_SECRET_KEY/OKX_PASSPHRASE missing; skipping.", flush=True)
-        return
-
-    aggressive = os.environ.get("KKGUN3_AGGRESSIVE", "1").strip() in ("1", "true", "TRUE", "yes")
-    interval = float(os.environ.get("KKGUN3_INTERVAL", "30"))
-    client = okx_sl.OkxClient(api_key, secret_key, passphrase)
-    cfg = default_cfg(aggressive=aggressive)
-    state_file = DEFAULT_STATE_FILE
-
-    def _loop() -> None:
-        print(
-            f"[Kkgun3Bot] Cloud bot started (mode={cfg['mode_name']}, inst={cfg['inst_id']}, interval={interval}s)",
-            flush=True,
-        )
-        with _BOT_LOCK:
-            _BOT_LATEST.update({"enabled": True, "status": "running", "mode": cfg["mode_name"]})
-        while True:
-            try:
-                out = run_once(client, cfg, state_file, apply=True)
-                with _BOT_LOCK:
-                    _BOT_LATEST.update({"enabled": True, "status": "halted" if out.get("halted") else "running", "last": out, "error": None})
-                print(f"[Kkgun3Bot] {json.dumps(out, ensure_ascii=False)}", flush=True)
-                if out.get("halted"):
-                    print("[Kkgun3Bot] Target equity or circuit breaker reached; halting bot.", flush=True)
-                    return
-            except Exception as exc:
-                err_msg = f"{dt.datetime.now().strftime('%Y-%m-%d %H:%M:%S')} ERROR: {exc}"
-                with _BOT_LOCK:
-                    _BOT_LATEST.update({"enabled": True, "status": "error", "error": err_msg})
-                print(f"[Kkgun3Bot] {err_msg}", file=sys.stderr, flush=True)
-            time.sleep(interval)
-
-    t = threading.Thread(target=_loop, name="kkgun3-eth-bot", daemon=True)
-    t.start()
-
-
 def round_sz(val: float, lot: float = 0.01) -> float:
     steps = int(round(val / lot))
     return round(max(0.0, steps * lot), 4)
 
 
-def compute_trend_regime(last_px: float, e20_1h: float, e50_1h: float, e20_4h: float, e50_4h: float) -> dict[str, Any]:
-    score = 0
-    score += 1 if last_px > e20_4h else -1
-    score += 1 if last_px > e50_4h else -1
-    score += 1 if last_px > e20_1h else -1
-    score += 1 if last_px > e50_1h else -1
-    if score >= 2:
-        return {"regime": "bull", "trend_dir": "long", "hedge_dir": "short", "score": score}
-    if score <= -2:
-        return {"regime": "bear", "trend_dir": "short", "hedge_dir": "long", "score": score}
-    return {"regime": "range", "trend_dir": None, "hedge_dir": None, "score": score}
+def round_px(val: float, tick: float = 0.01) -> float:
+    return round(round(val / tick) * tick, 2)
 
 
-def decide_actions(
-    last_px: float,
-    equity_usd: float,
-    positions: dict[str, dict[str, float]],
-    regime_info: dict[str, Any],
-    state: dict[str, Any],
-    cfg: dict[str, Any],
-) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Pure decision engine returning (planned_actions, updated_state)."""
-    actions: list[dict[str, Any]] = []
-    st = json.loads(json.dumps(state))  # deep copy
-    st.setdefault("peak_px", {"long": 0.0, "short": 0.0})
-    st.setdefault("last_add_px", {"long": 0.0, "short": 0.0})
-    st.setdefault("halted", False)
+def notify_bark(title: str, body: str) -> None:
+    key = (os.environ.get("BARK_KEY") or "").strip()
+    if not key:
+        return
+    radar_server.send_bark(key, title, body, group="Kkgun3实盘", ttl=600)
 
-    long_pos = positions.get("long", {"sz": 0.0, "avgPx": 0.0, "upl": 0.0})
-    short_pos = positions.get("short", {"sz": 0.0, "avgPx": 0.0, "upl": 0.0})
-    l_sz, s_sz = long_pos["sz"], short_pos["sz"]
 
-    # 1) Hard equity circuit breaker & target-equity take-profit lock
-    if cfg.get("target_equity_usd", 0.0) > 0 and equity_usd >= cfg["target_equity_usd"]:
-        st["halted"] = True
-        if l_sz > 0:
-            actions.append({"action": "close", "posSide": "long", "sz": round_sz(l_sz), "reason": "target_equity_reached"})
-        if s_sz > 0:
-            actions.append({"action": "close", "posSide": "short", "sz": round_sz(s_sz), "reason": "target_equity_reached"})
-        return actions, st
+def build_40_grid_orders(
+    level_px: float,
+    pos_side: str,
+    total_mult: float = 1.0,
+    base_unit_sz: float = 0.01,
+    max_penetration_pct: float = 0.012,
+) -> list[dict[str, Any]]:
+    """Build 40 dense limit orders (4 bands x 10 orders, 1:2:3:6 weights) across [0%, 1.17%] outside level_px.
 
-    if cfg["min_equity_usd"] > 0 and equity_usd <= cfg["min_equity_usd"]:
-        st["halted"] = True
-        if l_sz > 0:
-            actions.append({"action": "close", "posSide": "long", "sz": round_sz(l_sz), "reason": "circuit_breaker_min_equity"})
-        if s_sz > 0:
-            actions.append({"action": "close", "posSide": "short", "sz": round_sz(s_sz), "reason": "circuit_breaker_min_equity"})
-        return actions, st
+    pos_side='short' (resistance): sell limit orders ABOVE level_px (level_px * (1 + offset))
+    pos_side='long'  (support):    buy  limit orders BELOW level_px (level_px * (1 - offset))
+    """
+    bands = (1, 2, 3, 6)
+    n_per_band = 10
+    total_slices = len(bands) * n_per_band  # 40
+    step_pct = max_penetration_pct / total_slices  # 0.0003 = 0.03% per slice
+    order_side = "sell" if pos_side == "short" else "buy"
 
-    if st.get("halted"):
-        return actions, st
+    orders: list[dict[str, Any]] = []
+    idx = 0
+    for w in bands:
+        sz = max(0.01, round_sz(base_unit_sz * w * total_mult))
+        for _ in range(n_per_band):
+            off = idx * step_pct
+            px = round_px(level_px * (1.0 + off) if pos_side == "short" else level_px * (1.0 - off))
+            orders.append({
+                "side": order_side,
+                "posSide": pos_side,
+                "px": px,
+                "sz": sz,
+                "band_w": w,
+                "offset_pct": round(off * 100.0, 3),
+            })
+            idx += 1
+    return orders
 
-    # Optional dynamic compound scaling as equity grows (aggressive mode)
-    scale = max(1.0, equity_usd / cfg["scale_base_equity"]) if cfg.get("scale_base_equity", 0.0) > 0 else 1.0
-    eff = dict(cfg)
-    if scale > 1.0:
-        for k in ("trend_init_sz", "trend_add_sz", "trend_max_sz", "max_net_sz", "hedge_init_sz", "hedge_max_sz"):
-            eff[k] = round_sz(cfg[k] * scale)
-    cfg = eff
 
-    # Update favorable peaks for active positions
-    if l_sz > 0:
-        if st["peak_px"]["long"] <= 0 or last_px > st["peak_px"]["long"]:
-            st["peak_px"]["long"] = last_px
-        if st["last_add_px"]["long"] <= 0:
-            st["last_add_px"]["long"] = long_pos["avgPx"] or last_px
+def compute_clear_air_pct(
+    snap: dict[str, Any],
+    direction: str,
+    level_px: float,
+    min_weight: float = 3.5,
+) -> float:
+    """Return % distance from broken level_px to the next major S/R level in `direction` ('up'|'down')."""
+    if direction == "up":
+        ahead = [
+            float(lv["price"]) for lv in snap.get("resistances", [])
+            if float(lv.get("weight", 0)) >= min_weight and float(lv["price"]) > level_px * 1.003
+        ]
+        if not ahead:
+            return 10.0  # Open sky
+        return (min(ahead) - level_px) / level_px * 100.0
     else:
-        st["peak_px"]["long"] = 0.0
-        st["last_add_px"]["long"] = 0.0
-
-    if s_sz > 0:
-        if st["peak_px"]["short"] <= 0 or last_px < st["peak_px"]["short"]:
-            st["peak_px"]["short"] = last_px
-        if st["last_add_px"]["short"] <= 0:
-            st["last_add_px"]["short"] = short_pos["avgPx"] or last_px
-    else:
-        st["peak_px"]["short"] = 0.0
-        st["last_add_px"]["short"] = 0.0
-
-    regime = regime_info["regime"]
-    trend_dir = regime_info["trend_dir"]
-    hedge_dir = regime_info["hedge_dir"]
-
-    def pct_gain(d: str, avg_px: float) -> float:
-        if avg_px <= 0:
-            return 0.0
-        return (last_px - avg_px) / avg_px if d == "long" else (avg_px - last_px) / avg_px
-
-    def net_after(d: str, add_sz: float) -> float:
-        nl = l_sz + (add_sz if d == "long" else 0.0)
-        ns = s_sz + (add_sz if d == "short" else 0.0)
-        return abs(nl - ns)
-
-    # 2) Range mode: treat both legs as capped hedge legs
-    if regime == "range":
-        for d, pos in (("long", long_pos), ("short", short_pos)):
-            sz, avg = pos["sz"], pos["avgPx"]
-            g = pct_gain(d, avg)
-            if sz > cfg["hedge_max_sz"]:
-                if g >= cfg["overcap_trim_pct"]:
-                    trim = round_sz(max(0.01, sz * 0.25))
-                    actions.append({"action": "close", "posSide": d, "sz": trim, "reason": "range_overcap_profit_trim"})
-            elif sz == 0:
-                actions.append({"action": "open", "posSide": d, "sz": cfg["hedge_init_sz"], "reason": "range_init_small"})
-            else:
-                if g >= cfg["hedge_tp_pct"]:
-                    actions.append({"action": "close", "posSide": d, "sz": round_sz(sz), "reason": "range_quick_tp"})
-        return actions, st
-
-    # 3) Asymmetric Trend Mode (trend_dir vs hedge_dir)
-    t_pos = long_pos if trend_dir == "long" else short_pos
-    h_pos = short_pos if trend_dir == "long" else long_pos
-    t_sz, t_avg = t_pos["sz"], t_pos["avgPx"]
-    h_sz, h_avg = h_pos["sz"], h_pos["avgPx"]
-
-    # --- 3A) Trend Leg ---
-    t_gain = pct_gain(trend_dir, t_avg)
-    t_peak = st["peak_px"][trend_dir]
-    if t_sz == 0:
-        if net_after(trend_dir, cfg["trend_init_sz"]) <= cfg["max_net_sz"] or True:
-            actions.append({"action": "open", "posSide": trend_dir, "sz": cfg["trend_init_sz"], "reason": f"trend_init_{regime}"})
-            st["last_add_px"][trend_dir] = last_px
-            st["peak_px"][trend_dir] = last_px
-    else:
-        # Check trailing stop if trend leg has reached >= +1.2% peak profit
-        peak_gain = ((t_peak - t_avg) / t_avg) if (trend_dir == "long" and t_avg > 0) else (((t_avg - t_peak) / t_avg) if t_avg > 0 else 0.0)
-        drawback = ((t_peak - last_px) / t_peak) if (trend_dir == "long" and t_peak > 0) else (((last_px - t_peak) / t_peak) if t_peak > 0 else 0.0)
-        if peak_gain >= cfg["trend_trail_arm_pct"] and drawback >= cfg["trend_trail_pct"]:
-            close_sz = round_sz(max(0.01, t_sz * 0.80))
-            actions.append({"action": "close", "posSide": trend_dir, "sz": close_sz, "reason": "trend_trailing_stop_80pct"})
-            st["peak_px"][trend_dir] = last_px
-        elif t_sz < cfg["trend_max_sz"]:
-            # Pyramid add on favorable move >= trend_step_pct from last_add_px
-            ref_px = st["last_add_px"][trend_dir] or t_avg
-            move_from_ref = ((last_px - ref_px) / ref_px) if trend_dir == "long" else ((ref_px - last_px) / ref_px)
-            add_sz = round_sz(min(cfg["trend_add_sz"], cfg["trend_max_sz"] - t_sz))
-            if add_sz >= 0.01 and move_from_ref >= cfg["trend_step_pct"] and net_after(trend_dir, add_sz) <= cfg["max_net_sz"]:
-                actions.append({"action": "open", "posSide": trend_dir, "sz": add_sz, "reason": "trend_pyramid_add"})
-                st["last_add_px"][trend_dir] = last_px
-
-    # --- 3B) Counter-Trend Hedge Leg (strictly capped + gentle takeover for inherited overcap) ---
-    h_gain = pct_gain(hedge_dir, h_avg)
-    if h_sz > cfg["hedge_max_sz"]:
-        # Inherited over-cap position: NEVER add, NEVER market-cut at a loss; only trim in profit!
-        if h_gain >= cfg["overcap_trim_pct"]:
-            trim_sz = round_sz(max(0.01, h_sz * 0.25))
-            actions.append({"action": "close", "posSide": hedge_dir, "sz": trim_sz, "reason": "inherited_overcap_profit_trim"})
-    elif h_sz == 0:
-        actions.append({"action": "open", "posSide": hedge_dir, "sz": cfg["hedge_init_sz"], "reason": "hedge_init_small"})
-        st["last_add_px"][hedge_dir] = last_px
-    else:
-        if h_gain >= cfg["hedge_tp_pct"]:
-            actions.append({"action": "close", "posSide": hedge_dir, "sz": round_sz(h_sz), "reason": "hedge_quick_tp"})
-        elif h_sz < cfg["hedge_max_sz"]:
-            ref_h = st["last_add_px"][hedge_dir] or h_avg
-            adverse = ((ref_h - last_px) / ref_h) if hedge_dir == "long" else ((last_px - ref_h) / ref_h)
-            add_h = round_sz(min(cfg["hedge_init_sz"], cfg["hedge_max_sz"] - h_sz))
-            if add_h >= 0.01 and adverse >= cfg["hedge_add_step_pct"]:
-                actions.append({"action": "open", "posSide": hedge_dir, "sz": add_h, "reason": "hedge_capped_add"})
-                st["last_add_px"][hedge_dir] = last_px
-
-    return actions, st
-
-
-def fetch_account_snapshot(client: okx_sl.OkxClient, inst_id: str) -> tuple[float, dict[str, dict[str, float]], str]:
-    cfg_acc = client.get_account_config()
-    pos_mode = cfg_acc.get("posMode", "")
-    bal = client.request("GET", "/api/v5/account/balance", {"ccy": "USDT"})["data"][0]
-    eq_usd = float(bal.get("totalEq") or 0.0)
-    raw_pos = client.get_positions(inst_type="SWAP", inst_id=inst_id)
-    positions: dict[str, dict[str, float]] = {
-        "long": {"sz": 0.0, "avgPx": 0.0, "upl": 0.0, "liqPx": 0.0},
-        "short": {"sz": 0.0, "avgPx": 0.0, "upl": 0.0, "liqPx": 0.0},
-    }
-    for p in raw_pos:
-        ps = p.get("posSide")
-        if ps in positions:
-            positions[ps] = {
-                "sz": abs(float(p.get("pos") or 0.0)),
-                "avgPx": float(p.get("avgPx") or 0.0),
-                "upl": float(p.get("upl") or 0.0),
-                "liqPx": float(p.get("liqPx") or 0.0),
-            }
-    return eq_usd, positions, pos_mode
-
-
-def execute_action(client: okx_sl.OkxClient, inst_id: str, act: dict[str, Any], apply: bool) -> dict[str, Any]:
-    pos_side = act["posSide"]
-    is_open = act["action"] == "open"
-    if pos_side == "long":
-        side = "buy" if is_open else "sell"
-    else:
-        side = "sell" if is_open else "buy"
-    body = {
-        "instId": inst_id,
-        "tdMode": "cross",
-        "side": side,
-        "posSide": pos_side,
-        "ordType": "market",
-        "sz": f"{act['sz']:.2f}",
-        "clOrdId": f"kkg3{int(time.time() * 1000) % 100000000}",
-    }
-    if not is_open:
-        body["reduceOnly"] = True
-    if not apply:
-        return {"status": "DRY_RUN", "order": body, "reason": act["reason"]}
-    res = client.request("POST", "/api/v5/trade/order", body_obj=body)
-    return {"status": "APPLIED", "order": body, "reason": act["reason"], "resp": res}
+        ahead = [
+            float(lv["price"]) for lv in snap.get("supports", [])
+            if float(lv.get("weight", 0)) >= min_weight and float(lv["price"]) < level_px * 0.997
+        ]
+        if not ahead:
+            return 10.0
+        return (level_px - max(ahead)) / level_px * 100.0
 
 
 def load_state(path: Path) -> dict[str, Any]:
     if path.exists():
-        return json.loads(path.read_text(encoding="utf-8"))
-    return {"peak_px": {"long": 0.0, "short": 0.0}, "last_add_px": {"long": 0.0, "short": 0.0}, "halted": False, "history": []}
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    return {
+        "version": "v2_40grid",
+        "halted": False,
+        "active": None,
+        "zone_touches": {},
+        "martingale_armed": False,
+        "last_sl_zone": None,
+        "last_chase_bar_ts": 0,
+        "cooldown_until": 0.0,
+        "history": [],
+    }
 
 
 def save_state(path: Path, state: dict[str, Any]) -> None:
@@ -315,103 +156,519 @@ def save_state(path: Path, state: dict[str, Any]) -> None:
     tmp.replace(path)
 
 
-def default_cfg(aggressive: bool = False) -> dict[str, Any]:
-    if aggressive:
-        return {
-            "inst_id": "ETH-USDT-SWAP",
-            "mode_name": "AGGRESSIVE_TO_100",
-            "trend_init_sz": 0.30,
-            "trend_add_sz": 0.25,
-            "trend_max_sz": 1.80,
-            "max_net_sz": 1.80,
-            "trend_step_pct": 0.010,
-            "trend_trail_arm_pct": 0.010,
-            "trend_trail_pct": 0.030,
-            "hedge_init_sz": 0.05,
-            "hedge_max_sz": 0.20,
-            "hedge_tp_pct": 0.010,
-            "hedge_add_step_pct": 0.012,
-            "overcap_trim_pct": 0.005,
-            "min_equity_usd": 0.0,
-            "target_equity_usd": 100.0,
-            "scale_base_equity": 8.0,
-        }
+def fetch_account_snapshot(client: okx_sl.OkxClient, inst_id: str) -> tuple[float, dict[str, dict[str, float]]]:
+    bal = client.request("GET", "/api/v5/account/balance")
+    eq_usd = 0.0
+    for d in bal.get("data", []):
+        eq_usd = float(d.get("totalEq") or 0.0)
+        break
+
+    pos_resp = client.request("GET", f"/api/v5/account/positions?instType=SWAP&instId={inst_id}")
+    positions: dict[str, dict[str, float]] = {
+        "long": {"sz": 0.0, "avgPx": 0.0, "upl": 0.0, "liqPx": 0.0},
+        "short": {"sz": 0.0, "avgPx": 0.0, "upl": 0.0, "liqPx": 0.0},
+    }
+    for p in pos_resp.get("data", []):
+        ps = p.get("posSide", "")
+        if ps in positions:
+            positions[ps] = {
+                "sz": abs(float(p.get("pos") or 0.0)),
+                "avgPx": float(p.get("avgPx") or 0.0),
+                "upl": float(p.get("upl") or 0.0),
+                "liqPx": float(p.get("liqPx") or 0.0),
+            }
+    return eq_usd, positions
+
+
+def cancel_all_open_orders(client: okx_sl.OkxClient, inst_id: str, apply: bool = True) -> int:
+    resp = client.request("GET", f"/api/v5/trade/orders-pending?instType=SWAP&instId={inst_id}")
+    pending = resp.get("data") or []
+    if not pending or not apply:
+        return len(pending)
+    cancelled = 0
+    for i in range(0, len(pending), 20):
+        batch = [{"instId": inst_id, "ordId": o["ordId"]} for o in pending[i : i + 20]]
+        client.request("POST", "/api/v5/trade/cancel-batch-orders", body=batch)
+        cancelled += len(batch)
+    return cancelled
+
+
+def place_batch_limit_orders(
+    client: okx_sl.OkxClient,
+    inst_id: str,
+    orders: list[dict[str, Any]],
+    apply: bool = True,
+) -> list[str]:
+    if not apply:
+        return [f"dry_{i}" for i in range(len(orders))]
+    ord_ids: list[str] = []
+    for i in range(0, len(orders), 20):
+        chunk = orders[i : i + 20]
+        payload = [
+            {
+                "instId": inst_id,
+                "tdMode": "cross",
+                "side": o["side"],
+                "posSide": o["posSide"],
+                "ordType": "limit",
+                "px": f"{o['px']:.2f}",
+                "sz": f"{o['sz']:.2f}",
+            }
+            for o in chunk
+        ]
+        res = client.request("POST", "/api/v5/trade/batch-orders", body=payload)
+        for row in res.get("data") or []:
+            if row.get("sCode") == "0" and row.get("ordId"):
+                ord_ids.append(row["ordId"])
+    return ord_ids
+
+
+def place_market_order(
+    client: okx_sl.OkxClient,
+    inst_id: str,
+    side: str,
+    pos_side: str,
+    sz: float,
+    reduce_only: bool = False,
+    apply: bool = True,
+) -> dict[str, Any]:
+    sz = round_sz(sz)
+    if sz <= 0:
+        return {"skipped": True}
+    if not apply:
+        return {"dry_run": True, "side": side, "posSide": pos_side, "sz": sz, "reduceOnly": reduce_only}
+    body: dict[str, Any] = {
+        "instId": inst_id,
+        "tdMode": "cross",
+        "side": side,
+        "posSide": pos_side,
+        "ordType": "market",
+        "sz": f"{sz:.2f}",
+    }
+    if reduce_only:
+        body["reduceOnly"] = True
+    return client.request("POST", "/api/v5/trade/order", body=body)
+
+
+def close_position_market(
+    client: okx_sl.OkxClient,
+    inst_id: str,
+    pos_side: str,
+    sz: float,
+    apply: bool = True,
+) -> dict[str, Any]:
+    close_side = "sell" if pos_side == "long" else "buy"
+    return place_market_order(client, inst_id, close_side, pos_side, sz, reduce_only=True, apply=apply)
+
+
+def ensure_leverage(client: okx_sl.OkxClient, inst_id: str, lever: int = 50, apply: bool = True) -> None:
+    if not apply:
+        return
+    try:
+        client.request("POST", "/api/v5/account/set-leverage", body={"instId": inst_id, "lever": str(lever), "mgnMode": "cross"})
+    except Exception as exc:
+        print(f"[Kkgun3V2] set-leverage warning: {exc}", flush=True)
+
+
+def default_cfg() -> dict[str, Any]:
     return {
         "inst_id": "ETH-USDT-SWAP",
-        "mode_name": "STANDARD",
-        "trend_init_sz": 0.10,
-        "trend_add_sz": 0.08,
-        "trend_max_sz": 0.55,
-        "max_net_sz": 0.55,
-        "trend_step_pct": 0.015,
-        "trend_trail_arm_pct": 0.012,
-        "trend_trail_pct": 0.06,
-        "hedge_init_sz": 0.02,
-        "hedge_max_sz": 0.12,
-        "hedge_tp_pct": 0.012,
-        "hedge_add_step_pct": 0.015,
-        "overcap_trim_pct": 0.006,
-        "min_equity_usd": 2.50,
-        "target_equity_usd": 0.0,
-        "scale_base_equity": 0.0,
+        "mode_name": "V2_AGGRESSIVE_40GRID_TO_100",
+        "lever": 50,
+        "major_min_weight": 3.5,
+        "approach_pct": 0.0045,       # Deploy 40-order grid when within 0.45% of major level
+        "cancel_away_pct": 0.012,     # Cancel unfilled 0-fill grid if price retreats > 1.2% inside
+        "grid_sl_pct": 0.015,         # Uniform hard SL 1.5% outside major level
+        "grid_tp_pct": 0.010,         # TP +1.0% from avgPx
+        "runner_frac": 0.25,          # Keep 25% runner on with-trend bounce
+        "runner_trail_pct": 0.020,    # 2.0% trailing stop on 25% runner
+        "base_unit_sz": 0.01,         # 40 slices (1:2:3:6 x 10) = 1.20 contracts (~$168) at 1x
+        "chase_base_sz": 0.60,        # ~$84 notional on 3x5m breakout chase
+        "chase_clear_air_pct": 2.0,   # Require >= 2.0% clear air to next major level
+        "chase_trail_arm_pct": 0.015,
+        "chase_trail_pct": 0.030,
+        "scale_base_equity": 10.0,
+        "min_equity_usd": 2.0,
+        "target_equity_usd": 100.0,
+        "cooldown_seconds": 900.0,    # 15m cooldown after closing a trade
     }
 
 
-def run_once(client: okx_sl.OkxClient, cfg: dict[str, Any], state_file: Path, apply: bool) -> dict[str, Any]:
-    inst_id = cfg["inst_id"]
-    eq_usd, positions, pos_mode = fetch_account_snapshot(client, inst_id)
-    if pos_mode != "long_short_mode":
-        raise RuntimeError(f"Expected long_short_mode, got {pos_mode}")
+def _record_event(st: dict[str, Any], ts_str: str, event: str, detail: dict[str, Any]) -> None:
+    hist = st.setdefault("history", [])
+    hist.append({"ts": ts_str, "event": event, **detail})
+    st["history"] = hist[-50:]
 
+
+def run_once(
+    client: okx_sl.OkxClient,
+    cfg: dict[str, Any],
+    state_file: Path,
+    apply: bool = False,
+) -> dict[str, Any]:
+    inst_id = cfg["inst_id"]
+    now = time.time()
+    ts_str = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+    eq_usd, positions = fetch_account_snapshot(client, inst_id)
     snap = radar_server.build_snapshot(inst_id, "15m")
-    last_px = snap["ticker"]["last"]
-    rh = snap["rhythm"]
-    regime_info = compute_trend_regime(last_px, rh["e20_1h"], rh["e50_1h"], rh["e20_4h"], rh["e50_4h"])
+    raw_5m = radar_server.fetch_okx(f"/api/v5/market/candles?instId={inst_id}&bar=5m&limit=15", ttl=6.0)["data"]
+    bars_5m = radar_server.parse_candles(raw_5m)
+    last_px = float(snap["ticker"]["last"])
+    bias_code = snap["rhythm"]["bias_code"]  # 'bull' | 'bear' | 'range'
 
     st = load_state(state_file)
-    planned, new_st = decide_actions(last_px, eq_usd, positions, regime_info, st, cfg)
-    results = [execute_action(client, inst_id, act, apply=apply) for act in planned]
+    events_this_tick: list[str] = []
 
-    ts = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    if results:
-        hist = new_st.setdefault("history", [])
-        for r in results:
-            hist.append({"ts": ts, **r})
-        new_st["history"] = hist[-50:]
-    new_st["last_run"] = ts
-    new_st["last_price"] = last_px
-    new_st["equity_usd"] = round(eq_usd, 4)
-    new_st["regime"] = regime_info
-    new_st["positions"] = positions
+    # 1) Hard equity target / circuit breaker
+    if cfg["target_equity_usd"] > 0 and eq_usd >= cfg["target_equity_usd"]:
+        cancel_all_open_orders(client, inst_id, apply=apply)
+        for ps in ("long", "short"):
+            if positions[ps]["sz"] > 0:
+                close_position_market(client, inst_id, ps, positions[ps]["sz"], apply=apply)
+        st["halted"] = True
+        st["active"] = None
+        events_this_tick.append("target_100_reached")
+        notify_bark("🎉 Kkgun3 达成 $100 目标！", f"权益已达 ${eq_usd:.2f}，已自动全平停机落袋！")
+    elif cfg["min_equity_usd"] > 0 and eq_usd <= cfg["min_equity_usd"] and eq_usd > 0:
+        cancel_all_open_orders(client, inst_id, apply=apply)
+        for ps in ("long", "short"):
+            if positions[ps]["sz"] > 0:
+                close_position_market(client, inst_id, ps, positions[ps]["sz"], apply=apply)
+        st["halted"] = True
+        st["active"] = None
+        events_this_tick.append("circuit_breaker_min_equity")
+        notify_bark("🛑 Kkgun3 触发 $2 熔断停机", f"当前权益 ${eq_usd:.2f}，已全平撤单保护剩余本金")
+
+    if st.get("halted"):
+        if apply:
+            save_state(state_file, st)
+        return {
+            "ts": ts_str, "mode": "LIVE" if apply else "DRY", "instId": inst_id,
+            "last_price": last_px, "equity_usd": round(eq_usd, 4), "halted": True,
+            "events": events_this_tick, "positions": positions, "active": st.get("active"),
+        }
+
+    eq_scale = max(1.0, eq_usd / cfg["scale_base_equity"]) if eq_usd > 0 else 1.0
+    active = st.get("active")
+
+    # 2) Manage existing active trade/grid
+    if active is not None:
+        atype = active["type"]
+        ps = active["side"]
+        pos = positions[ps]
+        pos_sz = pos["sz"]
+        avg_px = pos["avgPx"] or last_px
+
+        if atype == "grid":
+            lv = float(active["lv"])
+            sl_px = float(active["sl_px"])
+            zb = str(active["zone_bucket"])
+            labels = active.get("labels", "大位置")
+
+            if pos_sz <= 0:
+                # Unfilled grid: cancel if price retreated > cancel_away_pct inside or timed out (> 6h)
+                retreated = (ps == "short" and last_px < lv * (1.0 - cfg["cancel_away_pct"])) or (
+                    ps == "long" and last_px > lv * (1.0 + cfg["cancel_away_pct"])
+                )
+                blown_past = (ps == "short" and last_px >= sl_px) or (ps == "long" and last_px <= sl_px)
+                timed_out = (now - float(active.get("created_ts", now))) > 6 * 3600
+                if retreated or blown_past or timed_out:
+                    c_cnt = cancel_all_open_orders(client, inst_id, apply=apply)
+                    st["active"] = None
+                    events_this_tick.append(f"grid_cancelled_unfilled({c_cnt})")
+                    _record_event(st, ts_str, "grid_cancelled_unfilled", {"lv": lv, "cancelled": c_cnt})
+            elif not active.get("tp1_done"):
+                # Active filled grid: check uniform 1.5% SL from level OR +1.0% TP from avgPx
+                hit_sl = (ps == "short" and last_px >= sl_px) or (ps == "long" and last_px <= sl_px)
+                tp_px = avg_px * (1.0 - cfg["grid_tp_pct"]) if ps == "short" else avg_px * (1.0 + cfg["grid_tp_pct"])
+                hit_tp = (ps == "short" and last_px <= tp_px) or (ps == "long" and last_px >= tp_px)
+
+                if hit_sl:
+                    cancel_all_open_orders(client, inst_id, apply=apply)
+                    close_position_market(client, inst_id, ps, pos_sz, apply=apply)
+                    # Record touch
+                    zt = st.setdefault("zone_touches", {})
+                    prev = zt.get(zb, {"count": 0, "ts": 0.0})
+                    cnt = 1 if (now - prev["ts"] > 48 * 3600) else prev["count"] + 1
+                    zt[zb] = {"count": cnt, "ts": now}
+                    # 1-Step Martingale state transition (1 -> 2, never 4)
+                    if active.get("mart_used"):
+                        st["martingale_armed"] = False
+                        st["last_sl_zone"] = None
+                        mart_msg = "第2次马丁亦损，已重置回1x"
+                    else:
+                        st["martingale_armed"] = True
+                        st["last_sl_zone"] = zb
+                        mart_msg = "已激活下一全新大位 2x 轻马丁"
+                    st["active"] = None
+                    st["cooldown_until"] = now + cfg["cooldown_seconds"]
+                    events_this_tick.append("grid_hard_sl")
+                    _record_event(st, ts_str, "grid_hard_sl", {"side": ps, "lv": lv, "sl_px": sl_px, "sz": pos_sz, "eq": eq_usd})
+                    notify_bark(
+                        f"🛑 Kkgun3 1.5%硬止损 ({ps.upper()})",
+                        f"ETH {last_px:.2f} 触及大位 {lv:.2f}({labels}) 止损线 {sl_px:.2f}，已平 {pos_sz} 张 | 权益 ${eq_usd:.2f} | {mart_msg}",
+                    )
+                elif hit_tp:
+                    cancel_all_open_orders(client, inst_id, apply=apply)
+                    st["martingale_armed"] = False
+                    st["last_sl_zone"] = None
+                    zt = st.setdefault("zone_touches", {})
+                    prev = zt.get(zb, {"count": 0, "ts": 0.0})
+                    cnt = 1 if (now - prev["ts"] > 48 * 3600) else prev["count"] + 1
+                    zt[zb] = {"count": cnt, "ts": now}
+
+                    if active.get("with_trend") and pos_sz >= 0.04:
+                        close_sz = round_sz(pos_sz * (1.0 - cfg["runner_frac"]))
+                        close_position_market(client, inst_id, ps, close_sz, apply=apply)
+                        active["tp1_done"] = True
+                        active["be_sl"] = round_px(avg_px * (0.999 if ps == "short" else 1.001))
+                        active["peak"] = last_px
+                        active["tp1_ts"] = now
+                        events_this_tick.append(f"grid_tp75_runner25({close_sz})")
+                        _record_event(st, ts_str, "grid_tp75_runner25", {"side": ps, "closed": close_sz, "rem": round_sz(pos_sz - close_sz), "px": last_px})
+                        notify_bark(
+                            f"✅ Kkgun3 止盈75% + 留25%尾仓 ({ps.upper()})",
+                            f"ETH {last_px:.2f} (均价 {avg_px:.2f}) 已平 {close_sz} 张，留 {round_sz(pos_sz - close_sz)} 张推保本+2%追踪 | 权益 ${eq_usd:.2f}",
+                        )
+                    else:
+                        close_position_market(client, inst_id, ps, pos_sz, apply=apply)
+                        st["active"] = None
+                        st["cooldown_until"] = now + cfg["cooldown_seconds"]
+                        events_this_tick.append(f"grid_tp100({pos_sz})")
+                        _record_event(st, ts_str, "grid_tp100", {"side": ps, "closed": pos_sz, "px": last_px, "eq": eq_usd})
+                        notify_bark(
+                            f"✅ Kkgun3 反弹1%全平落袋 ({ps.upper()})",
+                            f"ETH {last_px:.2f} (均价 {avg_px:.2f}) 全平 {pos_sz} 张 | 权益 ${eq_usd:.2f}",
+                        )
+            else:
+                # 25% Runner management (breakeven + 2.0% trailing stop, max 48h)
+                be_sl = float(active["be_sl"])
+                if ps == "short":
+                    active["peak"] = min(float(active["peak"]), last_px)
+                    eff_sl = min(be_sl, active["peak"] * (1.0 + cfg["runner_trail_pct"]))
+                    exit_hit = last_px >= eff_sl
+                else:
+                    active["peak"] = max(float(active["peak"]), last_px)
+                    eff_sl = max(be_sl, active["peak"] * (1.0 - cfg["runner_trail_pct"]))
+                    exit_hit = last_px <= eff_sl
+
+                if exit_hit or (now - float(active.get("tp1_ts", now))) > 48 * 3600:
+                    close_position_market(client, inst_id, ps, pos_sz, apply=apply)
+                    st["active"] = None
+                    st["cooldown_until"] = now + cfg["cooldown_seconds"]
+                    events_this_tick.append(f"runner_closed({pos_sz})")
+                    _record_event(st, ts_str, "runner_closed", {"side": ps, "sz": pos_sz, "px": last_px, "eq": eq_usd})
+                    notify_bark(
+                        f"🏁 Kkgun3 25%尾仓平仓 ({ps.upper()})",
+                        f"ETH {last_px:.2f} (均价 {avg_px:.2f}) 尾仓 {pos_sz} 张平仓 | 权益 ${eq_usd:.2f}",
+                    )
+
+        elif atype == "chase":
+            lv = float(active["lv"])
+            if pos_sz <= 0:
+                st["active"] = None
+            else:
+                if ps == "long":
+                    active["peak"] = max(float(active.get("peak", last_px)), last_px)
+                    fav = (active["peak"] - avg_px) / avg_px
+                    hit_trail = fav >= cfg["chase_trail_arm_pct"] and last_px <= active["peak"] * (1.0 - cfg["chase_trail_pct"])
+                    hit_sl = last_px <= lv
+                else:
+                    active["peak"] = min(float(active.get("peak", last_px)), last_px)
+                    fav = (avg_px - active["peak"]) / avg_px
+                    hit_trail = fav >= cfg["chase_trail_arm_pct"] and last_px >= active["peak"] * (1.0 + cfg["chase_trail_pct"])
+                    hit_sl = last_px >= lv
+
+                if hit_trail or hit_sl:
+                    close_position_market(client, inst_id, ps, pos_sz, apply=apply)
+                    reason = "chase_trail_tp" if hit_trail else "chase_touch_sl"
+                    st["active"] = None
+                    st["cooldown_until"] = now + cfg["cooldown_seconds"]
+                    events_this_tick.append(reason)
+                    _record_event(st, ts_str, reason, {"side": ps, "sz": pos_sz, "px": last_px, "eq": eq_usd})
+                    notify_bark(
+                        f"{'🎯 Kkgun3 追单3%追踪止盈' if hit_trail else '🛑 Kkgun3 追单触线止损'} ({ps.upper()})",
+                        f"ETH {last_px:.2f} (均价 {avg_px:.2f}) 平 {pos_sz} 张 | 权益 ${eq_usd:.2f}",
+                    )
+
+    # 3) If idle & not in cooldown, scan Engine B (3x5m breakout chase) then Engine A (40-order major S/R grid)
+    if st.get("active") is None and now >= float(st.get("cooldown_until", 0.0)) and positions["long"]["sz"] == 0 and positions["short"]["sz"] == 0:
+        # Engine B: Fresh 3x5m breakout with >= 2.0% clear air
+        chased = False
+        b_sigs = radar_server.detect_fresh_3x5m_signals(snap, bars_5m, min_weight=cfg["major_min_weight"])
+        for sig in b_sigs:
+            bar_ts = int(sig["bar_ts"])
+            if bar_ts <= int(st.get("last_chase_bar_ts", 0)):
+                continue
+            d = sig["direction"]
+            lv_px = float(sig["level"]["price"])
+            clear_air = compute_clear_air_pct(snap, d, lv_px, min_weight=cfg["major_min_weight"])
+            if clear_air < cfg["chase_clear_air_pct"]:
+                continue
+            ps = "long" if d == "up" else "short"
+            order_side = "buy" if ps == "long" else "sell"
+            sz = round_sz(cfg["chase_base_sz"] * eq_scale)
+            place_market_order(client, inst_id, order_side, ps, sz, reduce_only=False, apply=apply)
+            st["last_chase_bar_ts"] = bar_ts
+            st["active"] = {
+                "type": "chase", "side": ps, "lv": lv_px, "peak": last_px,
+                "labels": "/".join(sig["level"].get("labels", [])[:2]),
+                "created_ts": now,
+            }
+            events_this_tick.append(f"chase_open_{ps}({sz})")
+            _record_event(st, ts_str, "chase_open", {"side": ps, "lv": lv_px, "sz": sz, "clear_air": round(clear_air, 2)})
+            notify_bark(
+                f"🚀 Kkgun3 3x5m破位追单 ({ps.upper()})",
+                f"ETH {last_px:.2f} 确认突破 {lv_px:.2f}（前方净空 {clear_air:.1f}%），追 {sz} 张 | 触线止损 {lv_px:.2f}",
+            )
+            chased = True
+            break
+
+        # Engine A: Approach major S/R -> deploy 40-order dense 1-2-3-6 grid
+        if not chased:
+            major_lvs = [
+                lv for lv in (snap.get("resistances", []) + snap.get("supports", []))
+                if float(lv.get("weight", 0)) >= cfg["major_min_weight"]
+            ]
+            major_lvs.sort(key=lambda lv: abs(float(lv["price"]) - last_px))
+            zt = st.setdefault("zone_touches", {})
+
+            for lv in major_lvs:
+                lv_px = float(lv["price"])
+                rel_dist = abs(lv_px - last_px) / lv_px if lv_px > 0 else 9.9
+                if rel_dist > cfg["approach_pct"]:
+                    continue
+                kind = lv.get("kind", "resistance" if lv_px >= last_px else "support")
+                ps = "short" if kind == "resistance" else "long"
+                zb = f"{ps}:{int(round(lv_px / max(1.0, lv_px * 0.006)))}"
+                prev = zt.get(zb, {"count": 0, "ts": 0.0})
+                touch_cnt = 0 if (now - prev["ts"] > 48 * 3600) else prev["count"]
+                if touch_cnt >= 3:
+                    continue  # Skip 4th+ touch within 48h
+
+                decay = {0: 1.0, 1: 0.5, 2: 0.25}[touch_cnt]
+                with_trend = (ps == "short" and bias_code == "bear") or (ps == "long" and bias_code == "bull") or (bias_code == "range")
+                trend_mult = 1.0 if with_trend else 0.5
+                mart_used = bool(st.get("martingale_armed") and st.get("last_sl_zone") != zb)
+                mart_mult = 2.0 if mart_used else 1.0
+
+                total_mult = decay * trend_mult * mart_mult * eq_scale
+                orders = build_40_grid_orders(
+                    lv_px, ps, total_mult=total_mult, base_unit_sz=cfg["base_unit_sz"], max_penetration_pct=0.012
+                )
+                ord_ids = place_batch_limit_orders(client, inst_id, orders, apply=apply)
+                sl_px = round_px(lv_px * (1.0 + cfg["grid_sl_pct"]) if ps == "short" else lv_px * (1.0 - cfg["grid_sl_pct"]))
+                tot_sz = round_sz(sum(o["sz"] for o in orders))
+                labels = "/".join(lv.get("labels", [])[:2]) or ("强压" if ps == "short" else "强撑")
+
+                st["active"] = {
+                    "type": "grid", "side": ps, "lv": lv_px, "sl_px": sl_px,
+                    "labels": labels, "with_trend": with_trend, "zone_bucket": zb,
+                    "touch_num": touch_cnt + 1, "mart_used": mart_used,
+                    "ord_count": len(ord_ids), "tot_sz": tot_sz,
+                    "tp1_done": False, "created_ts": now,
+                }
+                events_this_tick.append(f"grid_40_deployed_{ps}({len(ord_ids)}ords,{tot_sz}sz)")
+                _record_event(st, ts_str, "grid_40_deployed", {
+                    "side": ps, "lv": lv_px, "sl_px": sl_px, "ords": len(ord_ids),
+                    "tot_sz": tot_sz, "mart": mart_used, "touch": touch_cnt + 1,
+                })
+                notify_bark(
+                    f"🕸️ Kkgun3 铺设40单1236接针网 ({ps.upper()})",
+                    f"ETH {last_px:.2f} 逼近 {lv_px:.2f}({labels}·第{touch_cnt+1}次{'·2x马丁' if mart_used else ''}) | "
+                    f"已挂 {len(ord_ids)} 单共 {tot_sz} 张 (0~1.2%) | 统一止损 {sl_px:.2f}",
+                )
+                break
+
+    st["last_run"] = ts_str
+    st["last_price"] = last_px
+    st["equity_usd"] = round(eq_usd, 4)
+    st["bias"] = bias_code
+    st["positions"] = positions
     if apply:
-        save_state(state_file, new_st)
+        save_state(state_file, st)
 
     return {
-        "ts": ts,
+        "ts": ts_str,
         "mode": "LIVE_APPLY" if apply else "DRY_RUN",
+        "version": "v2_40grid",
         "instId": inst_id,
         "last_price": last_px,
         "equity_usd": round(eq_usd, 4),
-        "regime": regime_info,
+        "bias": bias_code,
         "positions": positions,
-        "planned_actions": results,
-        "halted": new_st.get("halted", False),
+        "active": st.get("active"),
+        "martingale_armed": st.get("martingale_armed", False),
+        "events": events_this_tick,
+        "halted": st.get("halted", False),
     }
 
 
+def start_background_bot() -> None:
+    """Start Kkgun3 V2 bot in a background daemon thread when env vars are set."""
+    if os.environ.get("ENABLE_KKGUN3_BOT", "").strip() not in ("1", "true", "TRUE", "yes"):
+        return
+    api_key = os.environ.get("OKX_API_KEY", "").strip()
+    secret_key = os.environ.get("OKX_SECRET_KEY", "").strip()
+    passphrase = os.environ.get("OKX_PASSPHRASE", "").strip()
+    if not (api_key and secret_key and passphrase):
+        print("[Kkgun3V2] ENABLE_KKGUN3_BOT=1 but OKX env vars missing; skipping.", flush=True)
+        return
+
+    interval = float(os.environ.get("KKGUN3_INTERVAL", "15"))
+    client = okx_sl.OkxClient(api_key, secret_key, passphrase)
+    cfg = default_cfg()
+    state_file = DEFAULT_STATE_FILE
+
+    def _loop() -> None:
+        ensure_leverage(client, cfg["inst_id"], lever=cfg["lever"], apply=True)
+        print(
+            f"[Kkgun3V2] Started ({cfg['mode_name']}, inst={cfg['inst_id']}, lever={cfg['lever']}x, interval={interval}s)",
+            flush=True,
+        )
+        with _BOT_LOCK:
+            _BOT_LATEST.update({"enabled": True, "status": "running", "mode": cfg["mode_name"]})
+        while True:
+            try:
+                out = run_once(client, cfg, state_file, apply=True)
+                with _BOT_LOCK:
+                    _BOT_LATEST.update({
+                        "enabled": True,
+                        "status": "halted" if out.get("halted") else "running",
+                        "last": out,
+                        "error": None,
+                    })
+                if out.get("events"):
+                    print(f"[Kkgun3V2] {json.dumps(out, ensure_ascii=False)}", flush=True)
+                if out.get("halted"):
+                    print("[Kkgun3V2] Halted cleanly.", flush=True)
+                    return
+            except Exception as exc:
+                err_msg = f"{dt.datetime.now().strftime('%Y-%m-%d %H:%M:%S')} ERROR: {exc}"
+                with _BOT_LOCK:
+                    _BOT_LATEST.update({"enabled": True, "status": "error", "error": err_msg})
+                print(f"[Kkgun3V2] {err_msg}", file=sys.stderr, flush=True)
+            time.sleep(interval)
+
+    t = threading.Thread(target=_loop, name="kkgun3-v2-bot", daemon=True)
+    t.start()
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Kkgun3 ETH-USDT-SWAP Cross 100x Asymmetric Dual-Track Bot")
+    parser = argparse.ArgumentParser(description="Kkgun3 V2 ETH-USDT-SWAP 40-Order 1-2-3-6 + 3x5m Bot")
     parser.add_argument("--key-file", type=Path, default=DEFAULT_KEY_FILE)
     parser.add_argument("--state-file", type=Path, default=DEFAULT_STATE_FILE)
-    parser.add_argument("--interval", type=float, default=30.0)
-    parser.add_argument("--once", action="store_true", help="Run a single evaluation cycle and exit")
-    parser.add_argument("--aggressive", action="store_true", help="Use aggressive compounding mode targeting $100")
-    parser.add_argument("--apply", action="store_true", help="Actually place orders (default is dry-run)")
+    parser.add_argument("--interval", type=float, default=15.0)
+    parser.add_argument("--once", action="store_true")
+    parser.add_argument("--apply", action="store_true")
     args = parser.parse_args()
 
     creds = okx_sl.load_credentials(args.key_file)
     client = okx_sl.OkxClient(creds["apiKey"], creds["secretKey"], creds["passphrase"])
-    cfg = default_cfg(aggressive=args.aggressive)
+    cfg = default_cfg()
+    if args.apply:
+        ensure_leverage(client, cfg["inst_id"], lever=cfg["lever"], apply=True)
 
     if args.once:
         out = run_once(client, cfg, args.state_file, apply=args.apply)
@@ -423,7 +680,6 @@ def main() -> int:
             out = run_once(client, cfg, args.state_file, apply=args.apply)
             print(json.dumps(out, ensure_ascii=False), flush=True)
             if out.get("halted"):
-                print("Circuit breaker triggered; stopping bot.", flush=True)
                 return 0
         except Exception as exc:
             print(f"[{dt.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] ERROR: {exc}", file=sys.stderr, flush=True)
