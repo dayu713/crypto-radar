@@ -223,6 +223,59 @@ def place_batch_limit_orders(
     return ord_ids
 
 
+def cancel_single_order(client: okx_sl.OkxClient, inst_id: str, ord_id: str, apply: bool = True) -> None:
+    if not ord_id or not apply:
+        return
+    try:
+        client.request("POST", "/api/v5/trade/cancel-order", body_obj={"instId": inst_id, "ordId": ord_id})
+    except Exception:
+        pass
+
+
+def get_order_state(client: okx_sl.OkxClient, inst_id: str, ord_id: str) -> str:
+    if not ord_id:
+        return ""
+    try:
+        res = client.request("GET", "/api/v5/trade/order", params={"instId": inst_id, "ordId": ord_id})
+        rows = res.get("data") or []
+        return rows[0].get("state", "") if rows else ""
+    except Exception:
+        return ""
+
+
+def place_limit_tp_order(
+    client: okx_sl.OkxClient,
+    inst_id: str,
+    pos_side: str,
+    sz: float,
+    px: float,
+    apply: bool = True,
+) -> str:
+    """Place a Reduce-Only Limit Take-Profit order (Maker fee 0.02% + instant wick fill)."""
+    sz = round_sz(sz)
+    px = round_px(px)
+    if sz <= 0 or px <= 0:
+        return ""
+    if not apply:
+        return f"dry_tp_{px}_{sz}"
+    close_side = "sell" if pos_side == "long" else "buy"
+    body = {
+        "instId": inst_id,
+        "tdMode": "cross",
+        "side": close_side,
+        "posSide": pos_side,
+        "ordType": "limit",
+        "px": f"{px:.2f}",
+        "sz": f"{sz:.2f}",
+        "reduceOnly": True,
+    }
+    res = client.request("POST", "/api/v5/trade/order", body_obj=body)
+    rows = res.get("data") or []
+    if rows and rows[0].get("sCode") == "0":
+        return rows[0].get("ordId", "")
+    return ""
+
+
 def place_market_order(
     client: okx_sl.OkxClient,
     inst_id: str,
@@ -362,24 +415,29 @@ def run_once(
                 avg_px = pos["avgPx"] or last_px
                 cancel_all_open_orders(client, inst_id, apply=apply)
                 sl_px = round_px(avg_px * (1.0 + cfg["grid_sl_pct"]) if ps == "short" else avg_px * (1.0 - cfg["grid_sl_pct"]))
+                fav_pct = ((avg_px - last_px) / avg_px) if ps == "short" else ((last_px - avg_px) / avg_px)
+                is_existing_runner = (pos["sz"] <= 0.03 and fav_pct >= 0.015)
                 active = {
                     "type": "grid",
                     "side": ps,
                     "lv": avg_px,
                     "sl_px": sl_px,
-                    "labels": "重启自动接管持仓",
+                    "labels": "重启自动接管尾仓" if is_existing_runner else "重启自动接管持仓",
                     "with_trend": True,
                     "zone_bucket": f"{ps}:adopted",
                     "touch_num": 1,
                     "mart_used": False,
                     "ord_count": 0,
                     "tot_sz": pos["sz"],
-                    "tp1_done": False,
+                    "tp1_done": is_existing_runner,
+                    "be_sl": round_px(avg_px * (0.999 if ps == "short" else 1.001)),
+                    "peak": last_px,
+                    "tp1_ts": now,
                     "created_ts": now,
                 }
                 st["active"] = active
-                events_this_tick.append(f"adopted_orphan_{ps}({pos['sz']}@{avg_px:.2f})")
-                _record_event(st, ts_str, "adopted_orphan", {"side": ps, "sz": pos["sz"], "avgPx": avg_px})
+                events_this_tick.append(f"adopted_{'runner' if is_existing_runner else 'orphan'}_{ps}({pos['sz']}@{avg_px:.2f})")
+                _record_event(st, ts_str, "adopted_position", {"side": ps, "sz": pos["sz"], "avgPx": avg_px, "runner": is_existing_runner})
                 break
 
     # 2) Manage existing active trade/grid
@@ -413,12 +471,46 @@ def run_once(
                         f"ETH {last_px:.2f} 已远离大位 {lv:.2f}({labels}) 或超时，自动撤单 {c_cnt} 笔，释放槽位等待下次逼近",
                     )
             elif not active.get("tp1_done"):
-                # Active filled grid: check uniform 1.5% SL from level OR +1.0% TP from avgPx
+                # Active filled grid: check if our Reduce-Only Limit TP order already filled on the exchange!
+                tp_ord_id = active.get("tp_ord_id", "")
+                tp_ord_filled = bool(tp_ord_id and apply and get_order_state(client, inst_id, tp_ord_id) == "filled")
+
                 hit_sl = (ps == "short" and last_px >= sl_px) or (ps == "long" and last_px <= sl_px)
-                tp_px = avg_px * (1.0 - cfg["grid_tp_pct"]) if ps == "short" else avg_px * (1.0 + cfg["grid_tp_pct"])
+                tp_px = round_px(avg_px * (1.0 - cfg["grid_tp_pct"]) if ps == "short" else avg_px * (1.0 + cfg["grid_tp_pct"]))
                 hit_tp = (ps == "short" and last_px <= tp_px) or (ps == "long" and last_px >= tp_px)
 
-                if hit_sl:
+                if tp_ord_filled:
+                    # Exchange already filled our Limit Maker TP order! Clean remaining entry grid orders.
+                    cancel_all_open_orders(client, inst_id, apply=apply)
+                    st["martingale_armed"] = False
+                    st["last_sl_zone"] = None
+                    zt = st.setdefault("zone_touches", {})
+                    prev = zt.get(zb, {"count": 0, "ts": 0.0})
+                    cnt = 1 if (now - prev["ts"] > 48 * 3600) else prev["count"] + 1
+                    zt[zb] = {"count": cnt, "ts": now}
+                    closed_sz = float(active.get("tp_ord_sz", 0.0))
+                    if pos_sz > 0:
+                        active["tp1_done"] = True
+                        active["tp_ord_id"] = ""
+                        active["be_sl"] = round_px(avg_px * (0.999 if ps == "short" else 1.001))
+                        active["peak"] = last_px
+                        active["tp1_ts"] = now
+                        events_this_tick.append(f"limit_tp75_filled({closed_sz})")
+                        _record_event(st, ts_str, "limit_tp75_filled", {"side": ps, "closed": closed_sz, "rem": pos_sz, "px": active.get("tp_ord_px", last_px)})
+                        notify_bark(
+                            f"✅ Kkgun3 限价止盈75%成交 + 留25%尾仓 ({ps.upper()})",
+                            f"ETH 限价 {active.get('tp_ord_px', last_px)} 成交 {closed_sz} 张（Maker省费），留 {pos_sz} 张推保本+2%追踪 | 权益 ${eq_usd:.2f}",
+                        )
+                    else:
+                        st["active"] = None
+                        st["cooldown_until"] = now + cfg["cooldown_seconds"]
+                        events_this_tick.append(f"limit_tp100_filled({closed_sz})")
+                        _record_event(st, ts_str, "limit_tp100_filled", {"side": ps, "closed": closed_sz, "px": active.get("tp_ord_px", last_px), "eq": eq_usd})
+                        notify_bark(
+                            f"✅ Kkgun3 限价止盈100%成交 ({ps.upper()})",
+                            f"ETH 限价 {active.get('tp_ord_px', last_px)} 全平 {closed_sz} 张（Maker省费）| 权益 ${eq_usd:.2f}",
+                        )
+                elif hit_sl:
                     cancel_all_open_orders(client, inst_id, apply=apply)
                     close_position_market(client, inst_id, ps, pos_sz, apply=apply)
                     # Record touch
@@ -444,6 +536,7 @@ def run_once(
                         f"ETH {last_px:.2f} 触及大位 {lv:.2f}({labels}) 止损线 {sl_px:.2f}，已平 {pos_sz} 张 | 权益 ${eq_usd:.2f} | {mart_msg}",
                     )
                 elif hit_tp:
+                    # Fallback if price jumped past tp_px before limit TP was placed/filled
                     cancel_all_open_orders(client, inst_id, apply=apply)
                     st["martingale_armed"] = False
                     st["last_sl_zone"] = None
@@ -456,6 +549,7 @@ def run_once(
                         close_sz = round_sz(pos_sz * (1.0 - cfg["runner_frac"]))
                         close_position_market(client, inst_id, ps, close_sz, apply=apply)
                         active["tp1_done"] = True
+                        active["tp_ord_id"] = ""
                         active["be_sl"] = round_px(avg_px * (0.999 if ps == "short" else 1.001))
                         active["peak"] = last_px
                         active["tp1_ts"] = now
@@ -475,6 +569,21 @@ def run_once(
                             f"✅ Kkgun3 反弹1%全平落袋 ({ps.upper()})",
                             f"ETH {last_px:.2f} (均价 {avg_px:.2f}) 全平 {pos_sz} 张 | 权益 ${eq_usd:.2f}",
                         )
+                else:
+                    # Maintain a live Reduce-Only Limit TP order synced with current pos_sz & avg_px!
+                    target_tp_sz = round_sz(pos_sz * (1.0 - cfg["runner_frac"])) if (active.get("with_trend") and pos_sz >= 0.04) else round_sz(pos_sz)
+                    prev_tp_sz = float(active.get("tp_ord_sz", 0.0))
+                    prev_tp_px = float(active.get("tp_ord_px", 0.0))
+                    need_sync = (not tp_ord_id) or (abs(target_tp_sz - prev_tp_sz) >= 0.01) or (abs(tp_px - prev_tp_px) >= 0.25)
+                    if need_sync and target_tp_sz > 0:
+                        if tp_ord_id:
+                            cancel_single_order(client, inst_id, tp_ord_id, apply=apply)
+                        new_tp_id = place_limit_tp_order(client, inst_id, ps, target_tp_sz, tp_px, apply=apply)
+                        if new_tp_id:
+                            active["tp_ord_id"] = new_tp_id
+                            active["tp_ord_sz"] = target_tp_sz
+                            active["tp_ord_px"] = tp_px
+                            events_this_tick.append(f"limit_tp_synced({target_tp_sz}@{tp_px})")
             else:
                 # 25% Runner management (breakeven + 2.0% trailing stop, max 48h)
                 be_sl = float(active["be_sl"])
