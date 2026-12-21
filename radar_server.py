@@ -386,64 +386,62 @@ def build_snapshot(inst_id: str, bar: str) -> dict[str, Any]:
     atr_chart = calc_atr(chart_bars, 14)
     adx_1h = calc_adx(bars_1h, 14)
 
-    # Gather multi-timeframe S/R candidates using CLOSED bars only (exclude current forming bar
-    # so live breakouts/breakdowns don't drag the S/R line along with the price!)
+    # Gather multi-timeframe S/R candidates using CLOSED bars only — strictly keeping
+    # backtest-proven high-EV levels and filtering out noisy 1H/15m/5m swing pivots!
     c_1h = bars_1h[:-1] if len(bars_1h) > 2 else bars_1h
     c_4h = bars_4h[:-1] if len(bars_4h) > 2 else bars_4h
     c_1d = bars_1d[:-1] if len(bars_1d) > 2 else bars_1d
 
     candidates: list[dict[str, Any]] = [
-        {"price": max(b["h"] for b in c_1h[-24:]), "weight": 2.5, "label": "24H前高"},
-        {"price": min(b["l"] for b in c_1h[-24:]), "weight": 2.5, "label": "24H前低"},
-        {"price": e20_1h, "weight": 2.0, "label": "1H EMA20"},
-        {"price": e50_1h, "weight": 2.5, "label": "1H EMA50"},
-        {"price": e20_4h, "weight": 3.5, "label": "4H EMA20"},
-        {"price": e50_4h, "weight": 4.0, "label": "4H EMA50"},
-        {"price": max(b["h"] for b in c_1h[-60:]), "weight": 3.5, "label": "60H箱体上沿"},
-        {"price": min(b["l"] for b in c_1h[-60:]), "weight": 3.5, "label": "60H箱体下沿"},
-        {"price": max(b["h"] for b in c_4h[-20:]), "weight": 3.5, "label": "4H前高(3D)"},
-        {"price": min(b["l"] for b in c_4h[-20:]), "weight": 3.5, "label": "4H前低(3D)"},
-        {"price": max(b["h"] for b in c_4h[-42:]), "weight": 4.5, "label": "7D强阻力"},
-        {"price": min(b["l"] for b in c_4h[-42:]), "weight": 4.5, "label": "7D强支撑"},
+        {"price": max(b["h"] for b in c_1h[-24:]), "weight": 2.8, "label": "24H前高"},
+        {"price": min(b["l"] for b in c_1h[-24:]), "weight": 2.8, "label": "24H前低"},
+        {"price": e20_1h, "weight": 1.8, "label": "1H EMA20"},
+        {"price": e50_1h, "weight": 4.0, "label": "1H EMA50"},
+        {"price": e20_4h, "weight": 4.0, "label": "4H EMA20"},
+        {"price": e50_4h, "weight": 3.0, "label": "4H EMA50"},
+        {"price": max(b["h"] for b in c_1h[-60:]), "weight": 4.0, "label": "60H箱体上沿"},
+        {"price": min(b["l"] for b in c_1h[-60:]), "weight": 4.0, "label": "60H箱体下沿"},
+        {"price": max(b["h"] for b in c_4h[-20:]), "weight": 4.0, "label": "4H前高(3D)"},
+        {"price": min(b["l"] for b in c_4h[-20:]), "weight": 4.0, "label": "4H前低(3D)"},
+        {"price": max(b["h"] for b in c_4h[-42:]), "weight": 4.8, "label": "7D强阻力"},
+        {"price": min(b["l"] for b in c_4h[-42:]), "weight": 4.8, "label": "7D强支撑"},
         {"price": max(b["h"] for b in c_4h[-84:]), "weight": 5.0, "label": "14D大阻力"},
         {"price": min(b["l"] for b in c_4h[-84:]), "weight": 5.0, "label": "14D大支撑"},
     ]
     if c_1d:
         candidates.append({"price": max(b["h"] for b in c_1d[-30:]), "weight": 5.5, "label": "30D日线高点"})
         candidates.append({"price": min(b["l"] for b in c_1d[-30:]), "weight": 5.5, "label": "30D日线低点"})
+        # Daily swing pivots demoted to confluence booster only (weight 2.0, never solo strong)
         p_hi_1d, p_lo_1d = find_pivots(c_1d, 2, 2)
         for p in p_hi_1d[-3:]:
-            candidates.append({"price": p, "weight": 4.2, "label": "日线波段高点"})
+            candidates.append({"price": p, "weight": 2.0, "label": "日线波段高点"})
         for p in p_lo_1d[-3:]:
-            candidates.append({"price": p, "weight": 4.2, "label": "日线波段低点"})
-
-    p_hi_1h, p_lo_1h = find_pivots(bars_1h[-72:], 3, 3)
-    for p in p_hi_1h[-4:]:
-        candidates.append({"price": p, "weight": 1.8, "label": "1H波段高点"})
-    for p in p_lo_1h[-4:]:
-        candidates.append({"price": p, "weight": 1.8, "label": "1H波段低点"})
-
-    if bar in ("5m", "15m"):
-        p_hi_c, p_lo_c = find_pivots(chart_bars[-60:], 3, 3)
-        for p in p_hi_c[-3:]:
-            candidates.append({"price": p, "weight": 1.2, "label": f"{bar}短线高点"})
-        for p in p_lo_c[-3:]:
-            candidates.append({"price": p, "weight": 1.2, "label": f"{bar}短线低点"})
+            candidates.append({"price": p, "weight": 2.0, "label": "日线波段低点"})
 
     profile = TRADFI_PROFILES.get(inst_id)
     is_tradfi = profile is not None
     merge_pct = float(profile["merge_pct"]) if profile else 0.0025
 
-    # Deribit Options Call Wall / Put Wall (confluences automatically with S/R levels!)
+    # Major psychological round-number walls (BTC: 5000 pts [75.1% bounce!], ETH: 100 pts, SOL: 10 pts)
     coin = inst_id.split("-")[0].upper()
+    if not is_tradfi and last_px > 0:
+        round_step = 5000.0 if coin == "BTC" else (100.0 if coin == "ETH" else (10.0 if coin == "SOL" else 0.0))
+        if round_step > 0:
+            base_r = (int(last_px // round_step)) * round_step
+            r_lbl = f"{int(round_step)}点大整关"
+            for r_px in (base_r - round_step, base_r, base_r + round_step, base_r + 2 * round_step):
+                if r_px > 0 and abs(r_px - last_px) / last_px <= 0.16:
+                    candidates.append({"price": r_px, "weight": 4.8, "label": r_lbl})
+
+    # Deribit Options Call Wall / Put Wall (confluences automatically with S/R levels!)
     options_summary = None if is_tradfi else multi_liq.fetch_options_wall(coin, last_px, ttl=120.0)
     if options_summary:
         cw = options_summary.get("call_wall")
         pw = options_summary.get("put_wall")
         if cw:
-            candidates.append({"price": float(cw["strike"]), "weight": 4.2, "label": f"期权Call墙({options_summary['expiry']})"})
+            candidates.append({"price": float(cw["strike"]), "weight": 4.5, "label": f"期权Call墙({options_summary['expiry']})"})
         if pw:
-            candidates.append({"price": float(pw["strike"]), "weight": 4.2, "label": f"期权Put墙({options_summary['expiry']})"})
+            candidates.append({"price": float(pw["strike"]), "weight": 4.5, "label": f"期权Put墙({options_summary['expiry']})"})
 
     all_levels = cluster_levels(candidates, last_px, merge_pct=merge_pct)
     resistances = sorted([x for x in all_levels if x["kind"] == "resistance"], key=lambda x: x["price"])[:12]
@@ -901,8 +899,8 @@ def start_btc_bark_monitor(config_path: Path = BARK_CONFIG_PATH) -> None:
         return
     group = os.environ.get("BARK_GROUP") or cfg.get("group", "BTC雷达")
     ttl = int(os.environ.get("BARK_TTL") or cfg.get("ttl", 600))
-    min_weight = float(os.environ.get("BARK_MIN_WEIGHT") or cfg.get("min_weight", 3.5))
-    major_min_weight = float(os.environ.get("BARK_MAJOR_WEIGHT") or max(3.5, min_weight))
+    min_weight = float(os.environ.get("BARK_MIN_WEIGHT") or cfg.get("min_weight", 4.0))
+    major_min_weight = float(os.environ.get("BARK_MAJOR_WEIGHT") or max(4.0, min_weight))
     poll_seconds = float(cfg.get("poll_seconds", 20.0))
     cooldown_seconds = float(cfg.get("cooldown_seconds", 1800.0))
 

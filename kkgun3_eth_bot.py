@@ -328,7 +328,7 @@ def default_cfg() -> dict[str, Any]:
         "inst_id": "ETH-USDT-SWAP",
         "mode_name": "V2_AGGRESSIVE_40GRID_TO_100",
         "lever": 50,
-        "major_min_weight": 3.5,
+        "major_min_weight": 4.0,
         "approach_pct": 0.0045,       # Deploy 40-order grid when within 0.45% of major level
         "cancel_away_pct": 0.0065,    # Cancel unfilled 0-fill grid if price retreats > 0.65% inside
         "max_unfilled_seconds": 3600.0,  # Cancel unfilled 0-fill grid after 1 hour
@@ -643,6 +643,10 @@ def run_once(
         for sig in b_sigs:
             bar_ts = int(sig["bar_ts"])
             if bar_ts <= int(st.get("last_chase_bar_ts", 0)):
+                continue
+            # Never chase 3x5m breakouts on dynamic EMA lines (only horizontal structural levels!)
+            sig_labels = sig["level"].get("labels", [])
+            if sig_labels and all("EMA" in lb for lb in sig_labels):
                 continue
             d = sig["direction"]
             lv_px = float(sig["level"]["price"])
