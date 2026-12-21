@@ -420,6 +420,68 @@
     z-index: 99;
   }
   .toast.show { opacity: 1; }
+
+  /* 26-Stock Live Scanner */
+  .scanner-wrap {
+    max-width: 1680px;
+    margin: 0 auto;
+    padding: 0 16px 28px;
+  }
+  @media (max-width: 640px) {
+    .scanner-wrap { padding: 0 10px 20px; }
+  }
+  .scanner-scroll {
+    overflow-x: auto;
+    max-height: 460px;
+    overflow-y: auto;
+  }
+  .scanner-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+    min-width: 780px;
+  }
+  .scanner-table th {
+    position: sticky;
+    top: 0;
+    background: #141a27;
+    color: var(--muted);
+    font-weight: 600;
+    text-align: left;
+    padding: 8px 10px;
+    border-bottom: 1px solid var(--border);
+    z-index: 2;
+  }
+  .scanner-table td {
+    padding: 7px 10px;
+    border-bottom: 1px solid rgba(35,43,62,0.45);
+    white-space: nowrap;
+  }
+  .scanner-table tr:hover { background: #192132; cursor: pointer; }
+  .scanner-table tr.near-alert { background: rgba(245, 185, 66, 0.11); }
+  .scanner-table tr.near-alert td:first-child { box-shadow: inset 3px 0 0 var(--amber); }
+  .tier-badge {
+    display: inline-block;
+    font-size: 10px;
+    font-weight: 700;
+    padding: 1px 5px;
+    border-radius: 4px;
+    margin-left: 5px;
+  }
+  .tier-A { background: rgba(22, 199, 132, 0.2); color: #34d399; border: 1px solid rgba(22,199,132,0.45); }
+  .tier-B { background: rgba(99, 102, 241, 0.18); color: #a5b4fc; border: 1px solid rgba(99,102,241,0.4); }
+  .alerts-strip {
+    padding: 8px 14px;
+    border-top: 1px solid var(--border);
+    background: rgba(11, 14, 20, 0.45);
+    font-size: 11.5px;
+    color: var(--muted);
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .alerts-strip b { color: var(--amber); }
 </style>
 </head>
 <body>
@@ -526,6 +588,38 @@
           </div>
         </div>
         <div class="ladder" id="srLadder"></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="scanner-wrap">
+    <div class="card">
+      <div class="card-hd">
+        <span>美股 26 只入选标的 · 1H EMA50 / 4H EMA20 实时监控雷达 <span class="sub">(ATR 自适应 · Bark 自动推送 · 分组: 美股雷达)</span></span>
+        <span class="sub" id="usScanStatus">加载中...</span>
+      </div>
+      <div class="scanner-scroll">
+        <table class="scanner-table">
+          <thead>
+            <tr>
+              <th>标的 (分级)</th>
+              <th>现价 (点击复制)</th>
+              <th>24H%</th>
+              <th>距 1H EMA50</th>
+              <th>距 4H EMA20</th>
+              <th>1H ATR%</th>
+              <th>ADX 状态</th>
+              <th>建议止盈 / 止损 (ATR)</th>
+              <th>1-2-3-6 步长</th>
+            </tr>
+          </thead>
+          <tbody id="usScanTbody">
+            <tr><td colspan="9" style="text-align:center;color:var(--muted);padding:16px;">首次加载 26 只美股均线数据中（约 10~20 秒）...</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="alerts-strip" id="usRecentAlerts">
+        <span>近期触发提醒：暂无（当价格按 ADX/顺势条件触及 1H EMA50 或 4H EMA20 时自动推 Bark 并记录于此）</span>
       </div>
     </div>
   </div>
@@ -1013,10 +1107,77 @@ $("srFilter").addEventListener("click", (e) => {
   if (lastData) renderDetail(lastData);
 });
 
+async function fetchUsStockScanner() {
+  try {
+    const resp = await fetch("/api/us-stock-alerts");
+    const data = await resp.json();
+    if (data.error) throw new Error(data.error);
+    renderUsStockScanner(data);
+  } catch (e) {
+    console.error("us-stock-alerts error:", e);
+  }
+}
+
+function renderUsStockScanner(d) {
+  const st = $("usScanStatus");
+  if (st) {
+    st.textContent = `已就绪 ${d.ready_count || 0}/${d.watchlist_count || 26} · 价格更新 ${d.updated_at || "--"} · 均线 ${d.levels_updated_at || "--"}`;
+  }
+  const tbody = $("usScanTbody");
+  if (!tbody) return;
+  const items = d.items || [];
+  if (!items.length) {
+    tbody.innerHTML = `<tr><td colspan="9" style="text-align:center;color:var(--muted);padding:16px;">后台正在初始化 26 只美股均线，请稍候自动刷新...</td></tr>`;
+    return;
+  }
+  tbody.innerHTML = "";
+  items.forEach((it) => {
+    const tr = document.createElement("tr");
+    const near = Math.min(Math.abs(it.d50_pct), Math.abs(it.d20_pct)) <= 0.5;
+    if (near) tr.className = "near-alert";
+    tr.onclick = () => copyPrice(it.last);
+    const chgCls = it.chg24_pct >= 0 ? "up" : "dn";
+    const chgSign = it.chg24_pct >= 0 ? "+" : "";
+    const d50Sign = it.d50_pct >= 0 ? "+" : "";
+    const d20Sign = it.d20_pct >= 0 ? "+" : "";
+    const d50Hot = Math.abs(it.d50_pct) <= 0.5 ? "color:var(--amber);font-weight:700;" : "";
+    const d20Hot = Math.abs(it.d20_pct) <= 0.5 ? "color:var(--amber);font-weight:700;" : "";
+    const adxHtml = it.adx_ok
+      ? `<span class="up">${it.adx}</span> <span style="font-size:10.5px;color:var(--green)">震荡可接</span>`
+      : `<span class="dn">${it.adx}</span> <span style="font-size:10.5px;color:var(--amber)">单边顺势</span>`;
+    tr.innerHTML = `
+      <td><b>${it.sym}</b><span class="tier-badge tier-${it.tier}">${it.tier}级</span></td>
+      <td><b>${it.last}</b></td>
+      <td class="${chgCls}">${chgSign}${Number(it.chg24_pct).toFixed(2)}%</td>
+      <td style="${d50Hot}">${d50Sign}${it.d50_pct}% <span style="color:var(--muted);font-size:10.5px">(${it.e50_1h})</span></td>
+      <td style="${d20Hot}">${d20Sign}${it.d20_pct}% <span style="color:var(--muted);font-size:10.5px">(${it.e20_4h})</span></td>
+      <td>${it.atr_pct}%</td>
+      <td>${adxHtml}</td>
+      <td><span class="up">+${it.tp_pct}%</span> / <span class="dn">-${it.sl_pct}%</span></td>
+      <td style="color:var(--amber)">${it.grid_step_pct}%</td>
+    `;
+    tbody.appendChild(tr);
+  });
+
+  const recBox = $("usRecentAlerts");
+  const recs = d.recent_alerts || [];
+  if (recBox) {
+    if (!recs.length) {
+      recBox.innerHTML = `<span>近期触发提醒：暂无（价格按 ADX/顺势条件触及 1H EMA50 或 4H EMA20 时自动推 Bark 并记录于此）</span>`;
+    } else {
+      recBox.innerHTML = `<b>近期触发提醒 (${recs.length})：</b>` + recs.slice(0, 6).map((r) =>
+        `<div>[${r.ts}] <b>${r.sym}</b> (${r.tier}级) ${r.side === "short" ? "阻力空" : "支撑多"} · ${r.level_name} ${r.level_px} | 止盈 ${r.tp_px} / 止损 ${r.sl_px}</div>`
+      ).join("");
+    }
+  }
+}
+
 fetchOverview();
 fetchDetail();
+fetchUsStockScanner();
 setInterval(fetchDetail, 5000);
 setInterval(fetchOverview, 15000);
+setInterval(fetchUsStockScanner, 30000);
 </script>
 </body>
 </html>

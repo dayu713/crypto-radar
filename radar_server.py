@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 import multi_liq
+import us_stock_monitor
 
 BASE_DIR = Path(__file__).resolve().parent
 CRYPTO_INSTS = ("BTC-USDT-SWAP", "BTC-USD-SWAP", "ETH-USDT-SWAP", "SOL-USDT-SWAP")
@@ -647,6 +648,12 @@ def create_server(host: str, port: int) -> ThreadingHTTPServer:
                 except Exception as exc:
                     self._send_json({"error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
                 return
+            if parsed.path == "/api/us-stock-alerts":
+                try:
+                    self._send_json(us_stock_monitor.MONITOR.get_snapshot())
+                except Exception as exc:
+                    self._send_json({"error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
+                return
             if parsed.path == "/api/radar":
                 qs = urllib.parse.parse_qs(parsed.query)
                 inst_id = (qs.get("instId") or ["BTC-USDT-SWAP"])[0]
@@ -911,6 +918,7 @@ def main() -> int:
     args = parser.parse_args()
     multi_liq.AGGREGATOR.start()
     start_btc_bark_monitor()
+    us_stock_monitor.start_monitor()
     try:
         import kkgun3_eth_bot
         kkgun3_eth_bot.start_background_bot()
