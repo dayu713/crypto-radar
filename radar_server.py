@@ -209,6 +209,67 @@ def find_pivots(bars: list[dict[str, float]], left: int = 3, right: int = 3) -> 
     return highs, lows
 
 
+def find_structure_pivots(bars: list[dict[str, float]], left: int = 3, right: int = 3) -> dict[str, Any]:
+    """Identify confirmed swing highs/lows on visible bars and label them HH / LH / HL / LL."""
+    n = len(bars)
+    raw: list[dict[str, Any]] = []
+    for i in range(left, n - right):
+        h = bars[i]["h"]
+        l = bars[i]["l"]
+        is_hi = all(h >= bars[k]["h"] for k in range(i - left, i + right + 1)) and any(
+            h > bars[k]["h"] for k in range(i - left, i + right + 1)
+        )
+        is_lo = all(l <= bars[k]["l"] for k in range(i - left, i + right + 1)) and any(
+            l < bars[k]["l"] for k in range(i - left, i + right + 1)
+        )
+        if is_hi:
+            raw.append({"idx": i, "kind": "H", "price": h})
+        if is_lo:
+            raw.append({"idx": i, "kind": "L", "price": l})
+
+    cleaned: list[dict[str, Any]] = []
+    for p in raw:
+        if cleaned and cleaned[-1]["kind"] == p["kind"]:
+            if (p["kind"] == "H" and p["price"] > cleaned[-1]["price"]) or (
+                p["kind"] == "L" and p["price"] < cleaned[-1]["price"]
+            ):
+                cleaned[-1] = p
+        else:
+            cleaned.append(p)
+
+    last_h: float | None = None
+    last_l: float | None = None
+    pivots: list[dict[str, Any]] = []
+    last_h_tag = ""
+    last_l_tag = ""
+    for p in cleaned:
+        if p["kind"] == "H":
+            if last_h is not None:
+                tag = "HH" if p["price"] > last_h else "LH"
+                last_h_tag = tag
+                pivots.append({"idx": p["idx"], "kind": "H", "price": p["price"], "tag": tag})
+            last_h = p["price"]
+        else:
+            if last_l is not None:
+                tag = "HL" if p["price"] > last_l else "LL"
+                last_l_tag = tag
+                pivots.append({"idx": p["idx"], "kind": "L", "price": p["price"], "tag": tag})
+            last_l = p["price"]
+
+    if last_h_tag == "HH" and last_l_tag == "HL":
+        s_label, s_code = "多头结构 (HH+HL)", "bull"
+    elif last_h_tag == "LH" and last_l_tag == "LL":
+        s_label, s_code = "空头结构 (LH+LL)", "bear"
+    elif last_h_tag == "LH" and last_l_tag == "HL":
+        s_label, s_code = "三角收敛 (LH+HL · 变盘前夕)", "squeeze"
+    elif last_h_tag == "HH" and last_l_tag == "LL":
+        s_label, s_code = "喇叭震荡 (HH+LL)", "expand"
+    else:
+        s_label, s_code = "结构形成中", "range"
+
+    return {"pivots": pivots[-12:], "label": s_label, "code": s_code}
+
+
 def cluster_levels(candidates: list[dict[str, Any]], last_px: float, merge_pct: float = 0.0025) -> list[dict[str, Any]]:
     """Merge nearby S/R levels within merge_pct and keep highest strength + combined labels."""
     if not candidates:
@@ -551,6 +612,7 @@ def build_snapshot(inst_id: str, bar: str) -> dict[str, Any]:
         "supports": supports,
         "three_bar": three_bar,
         "candles": chart_bars[-90:],
+        "structure": find_structure_pivots(chart_bars[-90:], left=3, right=3),
         "liquidations": liq_summary,
         "walls": walls_summary,
         "options": options_summary,

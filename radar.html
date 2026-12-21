@@ -388,11 +388,16 @@
     <div class="left-col">
       <div class="card">
         <div class="card-hd">
-          <span>实时 K 线 + 动态支撑阻力位 <span class="sub" id="chartTitle">(15m · 虚线为多周期关键位)</span></span>
-          <div class="sr-filter" id="slFilter" title="在K线图上标注最近强压/强撑外侧止损线">
-            <button data-sl="0.015" class="active">止损 1.5%</button>
-            <button data-sl="0.012">1.2%</button>
-            <button data-sl="0">关</button>
+          <span>实时 K 线 + 动态支撑阻力位 <span class="sub" id="chartTitle">(15m · 虚线为多周期关键位)</span> <span class="tag" id="structBadge" style="margin-left:4px;">--</span></span>
+          <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+            <div class="sr-filter" id="structFilter">
+              <button data-st="1" class="active">结构 HH/HL</button>
+            </div>
+            <div class="sr-filter" id="slFilter" title="在K线图上标注最近强压/强撑外侧止损线">
+              <button data-sl="0.015" class="active">止损 1.5%</button>
+              <button data-sl="0.012">1.2%</button>
+              <button data-sl="0">关</button>
+            </div>
           </div>
         </div>
         <div class="chart-wrap">
@@ -539,6 +544,7 @@ let curInst = "BTC-USDT-SWAP";
 let curBar = "15m";
 let srMode = "strong";
 let slPct = 0.015;
+let showStruct = true;
 let liqMinUsd = 0;
 let lastData = null;
 let hoverIdx = -1;
@@ -588,6 +594,12 @@ function renderAll(d) {
   $("oi").textContent = Number(tk.oi_ccy).toLocaleString("en-US");
   $("updAt").textContent = d.updated_at;
   $("chartTitle").textContent = `(${d.bar} · 虚线为多周期关键支撑/阻力)`;
+  const sb = $("structBadge");
+  if (sb && d.structure) {
+    sb.textContent = d.structure.label;
+    sb.style.color = d.structure.code === "bull" ? "var(--green)" : d.structure.code === "bear" ? "var(--red)" : "var(--amber)";
+    sb.style.background = d.structure.code === "bull" ? "var(--green-soft)" : d.structure.code === "bear" ? "var(--red-soft)" : "rgba(245,185,66,0.16)";
+  }
 
   // Rhythm
   const bBadge = $("biasBadge");
@@ -951,6 +963,29 @@ function drawChart() {
     ctx.fillRect(x - bodyW / 2, top, bodyW, bh);
   });
 
+  // Market Structure HH / HL / LH / LL pivot badges
+  if (showStruct && lastData.structure && lastData.structure.pivots) {
+    ctx.save();
+    ctx.font = "bold 10px -apple-system, sans-serif";
+    ctx.textAlign = "center";
+    lastData.structure.pivots.forEach((p) => {
+      if (p.idx < 0 || p.idx >= bars.length) return;
+      const x = xOf(p.idx);
+      const isBullTag = p.tag === "HH" || p.tag === "HL";
+      const yBase = yOf(p.price);
+      const yText = p.kind === "H" ? Math.max(padT + 10, yBase - 8) : Math.min(H - padB - 6, yBase + 14);
+      const bw = 24, bh = 13;
+      ctx.fillStyle = isBullTag ? "rgba(22,199,132,0.22)" : "rgba(234,57,67,0.22)";
+      ctx.strokeStyle = isBullTag ? "rgba(22,199,132,0.75)" : "rgba(234,57,67,0.75)";
+      ctx.lineWidth = 1;
+      ctx.fillRect(x - bw / 2, yText - 10, bw, bh);
+      ctx.strokeRect(x - bw / 2, yText - 10, bw, bh);
+      ctx.fillStyle = isBullTag ? "#34d399" : "#ff6b72";
+      ctx.fillText(p.tag, x, yText);
+    });
+    ctx.restore();
+  }
+
   // Current price line
   const yNow = yOf(lastPx);
   ctx.save();
@@ -1044,6 +1079,13 @@ $("slFilter").addEventListener("click", (e) => {
   btn.classList.add("active");
   slPct = Number(btn.dataset.sl || 0);
   if (lastData) renderAll(lastData);
+});
+$("structFilter").addEventListener("click", (e) => {
+  const btn = e.target.closest("button");
+  if (!btn) return;
+  showStruct = !showStruct;
+  btn.classList.toggle("active", showStruct);
+  if (lastData) drawChart();
 });
 $("liqFilter").addEventListener("click", (e) => {
   const btn = e.target.closest("button");
