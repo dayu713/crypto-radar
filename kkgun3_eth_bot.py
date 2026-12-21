@@ -354,6 +354,34 @@ def run_once(
     eq_scale = max(1.0, eq_usd / cfg["scale_base_equity"]) if eq_usd > 0 else 1.0
     active = st.get("active")
 
+    # 1.5) Auto-adopt any live exchange position if `active` was lost (e.g. Render container restart)
+    if active is None:
+        for ps in ("short", "long"):
+            if positions[ps]["sz"] > 0:
+                pos = positions[ps]
+                avg_px = pos["avgPx"] or last_px
+                cancel_all_open_orders(client, inst_id, apply=apply)
+                sl_px = round_px(avg_px * (1.0 + cfg["grid_sl_pct"]) if ps == "short" else avg_px * (1.0 - cfg["grid_sl_pct"]))
+                active = {
+                    "type": "grid",
+                    "side": ps,
+                    "lv": avg_px,
+                    "sl_px": sl_px,
+                    "labels": "重启自动接管持仓",
+                    "with_trend": True,
+                    "zone_bucket": f"{ps}:adopted",
+                    "touch_num": 1,
+                    "mart_used": False,
+                    "ord_count": 0,
+                    "tot_sz": pos["sz"],
+                    "tp1_done": False,
+                    "created_ts": now,
+                }
+                st["active"] = active
+                events_this_tick.append(f"adopted_orphan_{ps}({pos['sz']}@{avg_px:.2f})")
+                _record_event(st, ts_str, "adopted_orphan", {"side": ps, "sz": pos["sz"], "avgPx": avg_px})
+                break
+
     # 2) Manage existing active trade/grid
     if active is not None:
         atype = active["type"]
