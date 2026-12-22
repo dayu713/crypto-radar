@@ -418,6 +418,31 @@ def build_snapshot(inst_id: str, bar: str) -> dict[str, Any]:
         for p in p_lo_1d[-3:]:
             candidates.append({"price": p, "weight": 2.0, "label": "日线波段低点"})
 
+    # Major 7D Swing Fibonacci retracement levels (ONLY when swing range >= 4.0%!)
+    if len(c_4h) >= 42:
+        w7 = c_4h[-42:]
+        hi_idx = max(range(len(w7)), key=lambda k: w7[k]["h"])
+        lo_idx = min(range(len(w7)), key=lambda k: w7[k]["l"])
+        hi7, lo7 = w7[hi_idx]["h"], w7[lo_idx]["l"]
+        if lo7 > 0 and (hi7 - lo7) / lo7 >= 0.04:
+            span = hi7 - lo7
+            if lo_idx < hi_idx:
+                # Upswing -> pullback retracement from high
+                fibs = [
+                    (hi7 - 0.382 * span, 3.5, "7D斐波0.382"),
+                    (hi7 - 0.500 * span, 4.0, "7D斐波0.500"),
+                    (hi7 - 0.618 * span, 4.0, "7D斐波0.618"),
+                ]
+            else:
+                # Downswing -> bounce retracement from low
+                fibs = [
+                    (lo7 + 0.382 * span, 3.5, "7D斐波0.382"),
+                    (lo7 + 0.500 * span, 4.0, "7D斐波0.500"),
+                    (lo7 + 0.618 * span, 4.0, "7D斐波0.618"),
+                ]
+            for fpx, fw, flbl in fibs:
+                candidates.append({"price": fpx, "weight": fw, "label": flbl})
+
     profile = TRADFI_PROFILES.get(inst_id)
     is_tradfi = profile is not None
     merge_pct = float(profile["merge_pct"]) if profile else 0.0025
