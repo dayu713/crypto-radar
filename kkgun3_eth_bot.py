@@ -644,9 +644,9 @@ def run_once(
             bar_ts = int(sig["bar_ts"])
             if bar_ts <= int(st.get("last_chase_bar_ts", 0)):
                 continue
-            # Never chase 3x5m breakouts on dynamic EMA lines (only horizontal structural levels!)
+            # Never chase 3x5m breakouts on dynamic EMA/Vegas lines (only horizontal structural levels!)
             sig_labels = sig["level"].get("labels", [])
-            if sig_labels and all("EMA" in lb for lb in sig_labels):
+            if sig_labels and all(("EMA" in lb or "维加斯" in lb) for lb in sig_labels):
                 continue
             d = sig["direction"]
             lv_px = float(sig["level"]["price"])

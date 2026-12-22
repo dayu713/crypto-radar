@@ -365,8 +365,8 @@ def build_snapshot(inst_id: str, bar: str) -> dict[str, Any]:
         b["ema20"] = round(chart_ema20[idx], 2 if last_px >= 100 else 4)
         b["ema50"] = round(chart_ema50[idx], 2 if last_px >= 100 else 4)
 
-    bars_1h = chart_bars if bar == "1H" else parse_candles(
-        fetch_okx(f"/api/v5/market/candles?instId={inst_id}&bar=1H&limit=100", ttl=12.0)["data"]
+    bars_1h = parse_candles(
+        fetch_okx(f"/api/v5/market/candles?instId={inst_id}&bar=1H&limit=240", ttl=12.0)["data"]
     )
     bars_4h = chart_bars if bar == "4H" else parse_candles(
         fetch_okx(f"/api/v5/market/candles?instId={inst_id}&bar=4H&limit=100", ttl=30.0)["data"]
@@ -377,7 +377,7 @@ def build_snapshot(inst_id: str, bar: str) -> dict[str, Any]:
 
     c1h = [b["c"] for b in bars_1h]
     c4h = [b["c"] for b in bars_4h]
-    e20_1h, e50_1h = calc_ema(c1h, 20)[-1], calc_ema(c1h, 50)[-1]
+    e20_1h, e50_1h, e144_1h = calc_ema(c1h, 20)[-1], calc_ema(c1h, 50)[-1], calc_ema(c1h, 144)[-1]
     e20_4h, e50_4h = calc_ema(c4h, 20)[-1], calc_ema(c4h, 50)[-1]
     rsi_chart = calc_rsi(chart_closes, 14)
     rsi_1h = calc_rsi(c1h, 14)
@@ -397,6 +397,7 @@ def build_snapshot(inst_id: str, bar: str) -> dict[str, Any]:
         {"price": min(b["l"] for b in c_1h[-24:]), "weight": 2.8, "label": "24H前低"},
         {"price": e20_1h, "weight": 1.8, "label": "1H EMA20"},
         {"price": e50_1h, "weight": 4.0, "label": "1H EMA50"},
+        {"price": e144_1h, "weight": 4.0, "label": "1H 维加斯144"},
         {"price": e20_4h, "weight": 4.0, "label": "4H EMA20"},
         {"price": e50_4h, "weight": 3.0, "label": "4H EMA50"},
         {"price": max(b["h"] for b in c_1h[-60:]), "weight": 4.0, "label": "60H箱体上沿"},
