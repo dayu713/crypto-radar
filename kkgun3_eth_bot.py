@@ -337,7 +337,8 @@ def default_cfg() -> dict[str, Any]:
         "runner_frac": 0.25,          # Keep 25% runner on with-trend bounce
         "runner_trail_pct": 0.020,    # 2.0% trailing stop on 25% runner
         "base_unit_sz": 0.01,         # 40 slices (1:2:3:6 x 10) = 1.20 contracts (~$168) at 1x
-        "chase_base_sz": 0.60,        # ~$84 notional on 3x5m breakout chase
+        "chase_base_sz": 0.60,        # ~$84 notional on normal 3x5m breakout chase
+        "chase_post_sl_sz": 1.00,     # ~$150 notional (~1.67x chase) when reversing right after Engine A SL
         "chase_clear_air_pct": 2.0,   # Require >= 2.0% clear air to next major level
         "chase_trail_arm_pct": 0.015,
         "chase_trail_pct": 0.030,
@@ -626,13 +627,17 @@ def run_once(
                 if hit_trail or hit_sl:
                     close_position_market(client, inst_id, ps, pos_sz, apply=apply)
                     reason = "chase_trail_tp" if hit_trail else "chase_touch_sl"
+                    if active.get("mart_used"):
+                        st["martingale_armed"] = False
+                        st["last_sl_zone"] = None
                     st["active"] = None
                     st["cooldown_until"] = now + cfg["cooldown_seconds"]
                     events_this_tick.append(reason)
-                    _record_event(st, ts_str, reason, {"side": ps, "sz": pos_sz, "px": last_px, "eq": eq_usd})
+                    _record_event(st, ts_str, reason, {"side": ps, "sz": pos_sz, "px": last_px, "eq": eq_usd, "mart_used": bool(active.get("mart_used"))})
+                    mart_note = " | 已重置马丁回1x" if active.get("mart_used") else ""
                     notify_bark(
                         f"{'🎯 Kkgun3 追单3%追踪止盈' if hit_trail else '🛑 Kkgun3 追单触线止损'} ({ps.upper()})",
-                        f"ETH {last_px:.2f} (均价 {avg_px:.2f}) 平 {pos_sz} 张 | 权益 ${eq_usd:.2f}",
+                        f"ETH {last_px:.2f} (均价 {avg_px:.2f}) 平 {pos_sz} 张 | 权益 ${eq_usd:.2f}{mart_note}",
                     )
 
     # 3) If idle & not in cooldown, scan Engine B (3x5m breakout chase) then Engine A (40-order major S/R grid)
@@ -655,18 +660,22 @@ def run_once(
                 continue
             ps = "long" if d == "up" else "short"
             order_side = "buy" if ps == "long" else "sell"
-            sz = round_sz(cfg["chase_base_sz"] * eq_scale)
+            use_chase_mart = bool(st.get("martingale_armed"))
+            base_chase = cfg["chase_post_sl_sz"] if use_chase_mart else cfg["chase_base_sz"]
+            sz = round_sz(base_chase * eq_scale)
             place_market_order(client, inst_id, order_side, ps, sz, reduce_only=False, apply=apply)
             st["last_chase_bar_ts"] = bar_ts
             st["active"] = {
                 "type": "chase", "side": ps, "lv": lv_px, "peak": last_px,
                 "labels": "/".join(sig["level"].get("labels", [])[:2]),
+                "mart_used": use_chase_mart,
                 "created_ts": now,
             }
-            events_this_tick.append(f"chase_open_{ps}({sz})")
-            _record_event(st, ts_str, "chase_open", {"side": ps, "lv": lv_px, "sz": sz, "clear_air": round(clear_air, 2)})
+            events_this_tick.append(f"chase_open_{ps}({sz}{',mart' if use_chase_mart else ''})")
+            _record_event(st, ts_str, "chase_open", {"side": ps, "lv": lv_px, "sz": sz, "clear_air": round(clear_air, 2), "mart_used": use_chase_mart})
+            mart_tag = " [止损反手加强追]" if use_chase_mart else ""
             notify_bark(
-                f"🚀 Kkgun3 3x5m破位追单 ({ps.upper()})",
+                f"🚀 Kkgun3 3x5m破位追单 ({ps.upper()}){mart_tag}",
                 f"ETH {last_px:.2f} 确认突破 {lv_px:.2f}（前方净空 {clear_air:.1f}%），追 {sz} 张 | 触线止损 {lv_px:.2f}",
             )
             chased = True
