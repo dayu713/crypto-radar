@@ -596,9 +596,12 @@ function renderAll(d) {
   $("chartTitle").textContent = `(${d.bar} · 虚线为多周期关键支撑/阻力)`;
   const sb = $("structBadge");
   if (sb && d.structure) {
-    sb.textContent = d.structure.label;
-    sb.style.color = d.structure.code === "bull" ? "var(--green)" : d.structure.code === "bear" ? "var(--red)" : "var(--amber)";
-    sb.style.background = d.structure.code === "bull" ? "var(--green-soft)" : d.structure.code === "bear" ? "var(--red-soft)" : "rgba(245,185,66,0.16)";
+    const mss = d.structure.mss;
+    const mssRecent = mss && mss.bars_ago <= 15;
+    sb.textContent = mssRecent ? `${d.structure.label} · ${mss.label}(${mss.bars_ago}根前)` : d.structure.label;
+    const tone = mssRecent ? mss.direction : d.structure.code;
+    sb.style.color = tone === "bull" ? "var(--green)" : tone === "bear" ? "var(--red)" : "var(--amber)";
+    sb.style.background = tone === "bull" ? "var(--green-soft)" : tone === "bear" ? "var(--red-soft)" : "rgba(245,185,66,0.16)";
   }
 
   // Rhythm
@@ -983,6 +986,34 @@ function drawChart() {
       ctx.fillStyle = isBullTag ? "#34d399" : "#ff6b72";
       ctx.fillText(p.tag, x, yText);
     });
+    // Draw latest confirmed MSS breakout line & badge
+    const mss = lastData.structure.mss;
+    if (mss && mss.pivot_idx >= 0 && mss.break_idx >= 0 && mss.break_idx < bars.length) {
+      const isBullMss = mss.direction === "bull";
+      const yMss = yOf(mss.pivot_price);
+      if (yMss >= padT && yMss <= H - padB) {
+        const x1 = xOf(mss.pivot_idx);
+        const x2 = xOf(Math.min(bars.length - 1, mss.break_idx + 6));
+        ctx.strokeStyle = isBullMss ? "#10b981" : "#f43f5e";
+        ctx.lineWidth = 1.6;
+        ctx.setLineDash([4, 3]);
+        ctx.beginPath();
+        ctx.moveTo(x1, yMss);
+        ctx.lineTo(x2, yMss);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        const xMid = xOf(mss.break_idx);
+        const lbl = `${mss.label} ${fmtPx(mss.pivot_price)}`;
+        const tw = ctx.measureText(lbl).width + 10;
+        const bx = Math.min(W - padR - tw - 2, Math.max(padL + 2, xMid - tw / 2));
+        const by = isBullMss ? Math.max(padT + 2, yMss - 18) : Math.min(H - padB - 16, yMss + 4);
+        ctx.fillStyle = isBullMss ? "rgba(16,185,129,0.92)" : "rgba(244,63,94,0.92)";
+        ctx.fillRect(bx, by, tw, 15);
+        ctx.fillStyle = "#ffffff";
+        ctx.textAlign = "left";
+        ctx.fillText(lbl, bx + 5, by + 11);
+      }
+    }
     ctx.restore();
   }
 

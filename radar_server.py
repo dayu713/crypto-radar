@@ -267,7 +267,51 @@ def find_structure_pivots(bars: list[dict[str, float]], left: int = 3, right: in
     else:
         s_label, s_code = "结构形成中", "range"
 
-    return {"pivots": pivots[-12:], "label": s_label, "code": s_code}
+    # Detect confirmed closed-bar Market Structure Shift (MSS):
+    # Bullish MSS: closed bar closes ABOVE the latest confirmed LH pivot.
+    # Bearish MSS: closed bar closes BELOW the latest confirmed HL pivot.
+    closed_end = n - 1  # exclude current forming bar (index n - 1)
+    latest_mss: dict[str, Any] | None = None
+    active_lh: dict[str, Any] | None = None
+    active_hl: dict[str, Any] | None = None
+    p_cursor = 0
+    for j in range(closed_end):
+        while p_cursor < len(pivots) and (pivots[p_cursor]["idx"] + right) <= j:
+            pv = pivots[p_cursor]
+            if pv["tag"] == "LH":
+                active_lh = pv
+            elif pv["tag"] == "HL":
+                active_hl = pv
+            p_cursor += 1
+        c_px = bars[j]["c"]
+        if active_lh is not None and c_px > active_lh["price"]:
+            latest_mss = {
+                "direction": "bull",
+                "label": "⚡ 看涨MSS",
+                "pivot_tag": "LH",
+                "pivot_price": active_lh["price"],
+                "pivot_idx": active_lh["idx"],
+                "break_idx": j,
+                "break_ts": int(bars[j]["ts"]),
+                "break_price": c_px,
+                "bars_ago": (closed_end - 1) - j,
+            }
+            active_lh = None
+        if active_hl is not None and c_px < active_hl["price"]:
+            latest_mss = {
+                "direction": "bear",
+                "label": "⚡ 看跌MSS",
+                "pivot_tag": "HL",
+                "pivot_price": active_hl["price"],
+                "pivot_idx": active_hl["idx"],
+                "break_idx": j,
+                "break_ts": int(bars[j]["ts"]),
+                "break_price": c_px,
+                "bars_ago": (closed_end - 1) - j,
+            }
+            active_hl = None
+
+    return {"pivots": pivots[-12:], "label": s_label, "code": s_code, "mss": latest_mss}
 
 
 def cluster_levels(candidates: list[dict[str, Any]], last_px: float, merge_pct: float = 0.0025) -> list[dict[str, Any]]:
@@ -913,6 +957,77 @@ def evaluate_major_level_alerts(
     return alerts
 
 
+def evaluate_mss_alerts(
+    snap: dict[str, Any],
+    bars_5m: list[dict[str, float]],
+    sent_mss_keys: set[tuple[str, str, int]],
+    major_min_weight: float = 4.0,
+    near_major_pct: float = 0.008,
+) -> list[tuple[str, str]]:
+    """Option A BTC MSS alerts:
+    1) All fresh 15m closed-bar MSS (bullish/bearish).
+    2) Fresh 5m closed-bar MSS ONLY when within 0.8% of a major S/R (weight >= major_min_weight).
+    """
+    alerts: list[tuple[str, str]] = []
+    last_px = float(snap["ticker"]["last"])
+    major_levels = [
+        lv for lv in (snap.get("resistances", []) + snap.get("supports", []))
+        if float(lv.get("weight", 0)) >= major_min_weight
+    ]
+
+    def nearest_major(ref_px: float) -> tuple[dict[str, Any] | None, float]:
+        best_lv = None
+        best_dist = 9.9
+        for lv in major_levels:
+            px = float(lv["price"])
+            if px <= 0:
+                continue
+            d = abs(ref_px - px) / px
+            if d < best_dist:
+                best_dist = d
+                best_lv = lv
+        return best_lv, best_dist
+
+    # 1) 15m MSS (all-weather)
+    mss15 = (snap.get("structure") or {}).get("mss")
+    if mss15 and int(mss15.get("bars_ago", 99)) == 0:
+        key15 = ("15m", mss15["direction"], int(mss15["break_ts"]))
+        if key15 not in sent_mss_keys:
+            sent_mss_keys.add(key15)
+            is_bull = mss15["direction"] == "bull"
+            title = "⚡ BTC 15m 看涨MSS (结构转多)" if is_bull else "⚡ BTC 15m 看跌MSS (结构转空)"
+            extra = ""
+            near_lv, near_d = nearest_major(last_px)
+            if near_lv and near_d <= 0.010:
+                lbl = "/".join(near_lv.get("labels", [])[:2]) or "大位置"
+                extra = f" | 附近大位 {float(near_lv['price']):.1f}（{lbl}）"
+            body = f"现价 {last_px:.1f} | 15m实体收破 {mss15['pivot_tag']} {float(mss15['pivot_price']):.1f}{extra}"
+            alerts.append((title, body))
+
+    # 2) 5m MSS near major S/R (<= 0.8%)
+    if len(bars_5m) >= 20:
+        struct5 = find_structure_pivots(bars_5m, left=3, right=3)
+        mss5 = struct5.get("mss")
+        if mss5 and int(mss5.get("bars_ago", 99)) == 0:
+            key5 = ("5m", mss5["direction"], int(mss5["break_ts"]))
+            if key5 not in sent_mss_keys:
+                lv_now, d_now = nearest_major(last_px)
+                lv_pv, d_pv = nearest_major(float(mss5["pivot_price"]))
+                near_lv, near_d = (lv_now, d_now) if d_now <= d_pv else (lv_pv, d_pv)
+                if near_lv and near_d <= near_major_pct:
+                    sent_mss_keys.add(key5)
+                    is_bull = mss5["direction"] == "bull"
+                    lbl = "/".join(near_lv.get("labels", [])[:2]) or "大位置"
+                    title = "⚡ BTC 大位确认! 5m 看涨MSS" if is_bull else "⚡ BTC 大位确认! 5m 看跌MSS"
+                    body = (
+                        f"大位置 {float(near_lv['price']):.1f}（{lbl}）附近走出5m结构转变，"
+                        f"实体收破 {mss5['pivot_tag']} {float(mss5['pivot_price']):.1f}，现价 {last_px:.1f}"
+                    )
+                    alerts.append((title, body))
+
+    return alerts
+
+
 def start_btc_bark_monitor(config_path: Path = BARK_CONFIG_PATH) -> None:
     cfg: dict[str, Any] = {}
     if config_path.exists():
@@ -931,18 +1046,19 @@ def start_btc_bark_monitor(config_path: Path = BARK_CONFIG_PATH) -> None:
     cooldown_seconds = float(cfg.get("cooldown_seconds", 1800.0))
 
     sent_bar_keys: set[tuple[str, int]] = set()
+    sent_mss_keys: set[tuple[str, str, int]] = set()
     zone_last_sent: dict[tuple[str, int], float] = {}
     level_state: dict[str, Any] = {}
 
     def _loop() -> None:
         print(
-            f"[Bark] BTC monitor active ({inst_id}, major_w={major_min_weight}, 3x5m_w={min_weight}, poll={poll_seconds}s)",
+            f"[Bark] BTC monitor active ({inst_id}, major_w={major_min_weight}, 3x5m_w={min_weight}, mss=15m+5m@major, poll={poll_seconds}s)",
             flush=True,
         )
         while True:
             try:
                 snap = build_snapshot(inst_id, "15m")
-                raw_5m = fetch_okx(f"/api/v5/market/candles?instId={inst_id}&bar=5m&limit=15", ttl=8.0)["data"]
+                raw_5m = fetch_okx(f"/api/v5/market/candles?instId={inst_id}&bar=5m&limit=60", ttl=8.0)["data"]
                 bars_5m = parse_candles(raw_5m)
                 now = time.time()
 
@@ -954,6 +1070,17 @@ def start_btc_bark_monitor(config_path: Path = BARK_CONFIG_PATH) -> None:
                     now,
                     major_min_weight=major_min_weight,
                     cooldown_seconds=cooldown_seconds,
+                ):
+                    if send_bark(bark_key, title, body, group=group, ttl=ttl):
+                        print(f"[Bark] Sent: {title} | {body}", flush=True)
+
+                # A2) Option A MSS alerts: 15m all-weather + 5m within 0.8% of major S/R
+                for title, body in evaluate_mss_alerts(
+                    snap,
+                    bars_5m,
+                    sent_mss_keys,
+                    major_min_weight=major_min_weight,
+                    near_major_pct=0.008,
                 ):
                     if send_bark(bark_key, title, body, group=group, ttl=ttl):
                         print(f"[Bark] Sent: {title} | {body}", flush=True)
