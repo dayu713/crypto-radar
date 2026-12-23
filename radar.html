@@ -852,6 +852,14 @@ function drawChart() {
     .filter((lv) => lv.price >= minP * 0.965 && lv.price <= maxP * 1.035);
   srVisible.forEach((lv) => { minP = Math.min(minP, lv.price); maxP = Math.max(maxP, lv.price); });
 
+  // Observation line: 1H EMA20 (distinct purple/lavender color, independent of strong S/R filter)
+  const e20_1h = lastData.rhythm && lastData.rhythm.e20_1h ? Number(lastData.rhythm.e20_1h) : 0;
+  const showE20_1h = e20_1h > 0 && e20_1h >= minP * 0.96 && e20_1h <= maxP * 1.04;
+  if (showE20_1h) {
+    minP = Math.min(minP, e20_1h);
+    maxP = Math.max(maxP, e20_1h);
+  }
+
   // Compute nearest resistance & support stop-loss lines (outside major S/R by slPct)
   const slLines = [];
   if (slPct > 0) {
@@ -912,6 +920,25 @@ function drawChart() {
     ctx.fillStyle = isRes ? "rgba(234,57,67,0.9)" : "rgba(22,199,132,0.9)";
     ctx.fillText(`${lv.labels[0] || ""}`, padL + 4, y - 3);
   });
+
+  // Observation line: 1H EMA20 (purple dashed, clearly distinguished from red/green strong S/R)
+  if (showE20_1h) {
+    const y20 = yOf(e20_1h);
+    ctx.save();
+    ctx.strokeStyle = "rgba(192,132,252,0.9)";
+    ctx.lineWidth = 1.4;
+    ctx.setLineDash([6, 3]);
+    ctx.beginPath(); ctx.moveTo(padL, y20); ctx.lineTo(W - padR, y20); ctx.stroke();
+    ctx.restore();
+
+    ctx.fillStyle = "#7e22ce";
+    ctx.fillRect(W - padR + 2, y20 - 8, padR - 4, 16);
+    ctx.fillStyle = "#f3e8ff";
+    ctx.fillText(fmtPx(e20_1h), W - padR + 6, y20 + 4);
+
+    ctx.fillStyle = "#c084fc";
+    ctx.fillText(`👁 1H EMA20 (观察)`, padL + 4, y20 - 3);
+  }
 
   // Stop-loss lines outside nearest resistance & support
   slLines.forEach((s) => {
