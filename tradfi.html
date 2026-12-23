@@ -1175,9 +1175,12 @@ function renderUsStockScanner(d) {
 fetchOverview();
 fetchDetail();
 fetchUsStockScanner();
-setInterval(fetchDetail, 5000);
-setInterval(fetchOverview, 15000);
-setInterval(fetchUsStockScanner, 30000);
+setInterval(() => { if (!document.hidden) fetchDetail(); }, 10000);
+setInterval(() => { if (!document.hidden) fetchOverview(); }, 30000);
+setInterval(() => { if (!document.hidden) fetchUsStockScanner(); }, 60000);
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) { fetchDetail(); fetchOverview(); }
+});
 </script>
 </body>
 </html>

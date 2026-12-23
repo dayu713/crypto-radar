@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import datetime as dt
+import gzip
 import json
 import os
 import threading
@@ -724,14 +725,29 @@ def create_server(host: str, port: int) -> ThreadingHTTPServer:
     tradfi_html_path = BASE_DIR / "tradfi.html"
 
     class Handler(BaseHTTPRequestHandler):
-        def _send_json(self, obj: dict[str, Any], status: int = HTTPStatus.OK) -> None:
-            payload = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        def _send_bytes(
+            self,
+            payload: bytes,
+            content_type: str,
+            status: int = HTTPStatus.OK,
+            cache_control: str = "no-store",
+        ) -> None:
+            accept_enc = self.headers.get("Accept-Encoding", "")
+            use_gzip = ("gzip" in accept_enc) and (len(payload) >= 512)
+            out = gzip.compress(payload, compresslevel=6) if use_gzip else payload
             self.send_response(status)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Content-Type", content_type)
+            self.send_header("Cache-Control", cache_control)
+            if use_gzip:
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Vary", "Accept-Encoding")
+            self.send_header("Content-Length", str(len(out)))
             self.end_headers()
-            self.wfile.write(payload)
+            self.wfile.write(out)
+
+        def _send_json(self, obj: dict[str, Any], status: int = HTTPStatus.OK) -> None:
+            payload = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            self._send_bytes(payload, "application/json; charset=utf-8", status=status)
 
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
@@ -755,22 +771,10 @@ def create_server(host: str, port: int) -> ThreadingHTTPServer:
                     self._send_json({"error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
                 return
             if parsed.path in ("/", "/radar.html"):
-                body = html_path.read_bytes()
-                self.send_response(HTTPStatus.OK)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Cache-Control", "no-store")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
+                self._send_bytes(html_path.read_bytes(), "text/html; charset=utf-8")
                 return
             if parsed.path in ("/tradfi", "/tradfi.html"):
-                body = tradfi_html_path.read_bytes()
-                self.send_response(HTTPStatus.OK)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Cache-Control", "no-store")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
+                self._send_bytes(tradfi_html_path.read_bytes(), "text/html; charset=utf-8")
                 return
             if parsed.path == "/api/tradfi-overview":
                 try:

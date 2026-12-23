@@ -1155,7 +1155,8 @@ $("liqFilter").addEventListener("click", (e) => {
 });
 
 fetchRadar();
-setInterval(fetchRadar, 5000);
+setInterval(() => { if (!document.hidden) fetchRadar(); }, 10000);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) fetchRadar(); });
 </script>
 </body>
 </html>
