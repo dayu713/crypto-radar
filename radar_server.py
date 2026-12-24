@@ -82,26 +82,50 @@ TRADFI_PROFILES: dict[str, dict[str, Any]] = {
     },
 }
 
-# Simple in-memory TTL cache to avoid hammering OKX REST
+# Simple in-memory TTL cache + gentle rate limiter + stale-cache fallback on 429
 _CACHE_LOCK = threading.Lock()
 _CACHE: dict[str, tuple[float, Any]] = {}
+_OKX_REQ_LOCK = threading.Lock()
+_OKX_LAST_REQ = 0.0
 
 
-def fetch_okx(path: str, ttl: float = 3.0) -> dict[str, Any]:
+def fetch_okx(path: str, ttl: float = 5.0) -> dict[str, Any]:
+    global _OKX_LAST_REQ
     now = time.time()
     with _CACHE_LOCK:
         hit = _CACHE.get(path)
         if hit and (now - hit[0]) < ttl:
             return hit[1]
+
     url = f"https://www.okx.com{path}"
     req = urllib.request.Request(url, headers={"User-Agent": "okx-radar/1.0"})
-    with urllib.request.urlopen(req, timeout=10) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
-    if data.get("code") != "0":
-        raise RuntimeError(f"OKX API error on {path}: {data}")
-    with _CACHE_LOCK:
-        _CACHE[path] = (now, data)
-    return data
+    last_exc: Exception | None = None
+    attempts = 1 if hit else 3  # If we have stale cache, fail fast to stale; on cold start, retry with backoff
+    for attempt in range(attempts):
+        with _OKX_REQ_LOCK:
+            gap = time.time() - _OKX_LAST_REQ
+            if gap < 0.14:
+                time.sleep(0.14 - gap)
+            _OKX_LAST_REQ = time.time()
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            if data.get("code") != "0":
+                raise RuntimeError(f"OKX API error on {path}: {data}")
+            with _CACHE_LOCK:
+                _CACHE[path] = (time.time(), data)
+            return data
+        except Exception as exc:
+            last_exc = exc
+            if hit:
+                # Serve stale cached data and back off for 20s so we don't keep hammering OKX on 429
+                with _CACHE_LOCK:
+                    _CACHE[path] = (time.time() - max(0.0, ttl - 20.0), hit[1])
+                return hit[1]
+            if attempt < attempts - 1:
+                time.sleep(0.8 * (attempt + 1))
+
+    raise last_exc if last_exc is not None else RuntimeError(f"OKX fetch failed: {path}")
 
 
 def inst_to_uly(inst_id: str) -> str:
@@ -392,16 +416,16 @@ def build_snapshot(inst_id: str, bar: str) -> dict[str, Any]:
         bar = "15m"
     uly = inst_to_uly(inst_id)
 
-    tk = fetch_okx(f"/api/v5/market/ticker?instId={inst_id}", ttl=2.0)["data"][0]
+    tk = fetch_okx(f"/api/v5/market/ticker?instId={inst_id}", ttl=5.0)["data"][0]
     last_px = float(tk["last"])
     open24 = float(tk["open24h"])
     chg24 = (last_px - open24) / open24 * 100.0 if open24 > 0 else 0.0
 
-    fr_data = fetch_okx(f"/api/v5/public/funding-rate?instId={inst_id}", ttl=30.0)["data"][0]
-    oi_data = fetch_okx(f"/api/v5/public/open-interest?instType=SWAP&uly={uly}", ttl=20.0)["data"][0]
+    fr_data = fetch_okx(f"/api/v5/public/funding-rate?instId={inst_id}", ttl=120.0)["data"][0]
+    oi_data = fetch_okx(f"/api/v5/public/open-interest?instType=SWAP&uly={uly}", ttl=60.0)["data"][0]
 
     # Active chart candles + 1H and 4H for multi-timeframe S/R & trend
-    raw_chart = fetch_okx(f"/api/v5/market/candles?instId={inst_id}&bar={bar}&limit=120", ttl=4.0)["data"]
+    raw_chart = fetch_okx(f"/api/v5/market/candles?instId={inst_id}&bar={bar}&limit=120", ttl=12.0)["data"]
     chart_bars = parse_candles(raw_chart)
     chart_closes = [b["c"] for b in chart_bars]
     chart_ema20 = calc_ema(chart_closes, 20)
@@ -411,13 +435,13 @@ def build_snapshot(inst_id: str, bar: str) -> dict[str, Any]:
         b["ema50"] = round(chart_ema50[idx], 2 if last_px >= 100 else 4)
 
     bars_1h = parse_candles(
-        fetch_okx(f"/api/v5/market/candles?instId={inst_id}&bar=1H&limit=240", ttl=12.0)["data"]
+        fetch_okx(f"/api/v5/market/candles?instId={inst_id}&bar=1H&limit=240", ttl=60.0)["data"]
     )
     bars_4h = chart_bars if bar == "4H" else parse_candles(
-        fetch_okx(f"/api/v5/market/candles?instId={inst_id}&bar=4H&limit=100", ttl=30.0)["data"]
+        fetch_okx(f"/api/v5/market/candles?instId={inst_id}&bar=4H&limit=100", ttl=180.0)["data"]
     )
     bars_1d = parse_candles(
-        fetch_okx(f"/api/v5/market/candles?instId={inst_id}&bar=1D&limit=45", ttl=120.0)["data"]
+        fetch_okx(f"/api/v5/market/candles?instId={inst_id}&bar=1D&limit=45", ttl=600.0)["data"]
     )
 
     c1h = [b["c"] for b in bars_1h]
@@ -1021,7 +1045,7 @@ def start_btc_bark_monitor(config_path: Path = BARK_CONFIG_PATH) -> None:
     ttl = int(os.environ.get("BARK_TTL") or cfg.get("ttl", 600))
     min_weight = float(os.environ.get("BARK_MIN_WEIGHT") or cfg.get("min_weight", 4.0))
     major_min_weight = float(os.environ.get("BARK_MAJOR_WEIGHT") or max(4.0, min_weight))
-    poll_seconds = float(cfg.get("poll_seconds", 20.0))
+    poll_seconds = float(cfg.get("poll_seconds", 30.0))
     cooldown_seconds = float(cfg.get("cooldown_seconds", 1800.0))
 
     sent_bar_keys: set[tuple[str, int]] = set()
