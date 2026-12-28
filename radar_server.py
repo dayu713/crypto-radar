@@ -643,6 +643,33 @@ def build_snapshot(inst_id: str, bar: str) -> dict[str, Any]:
             "long_at_sup": _make_grid(strong_sup, False),
         }
 
+    # Coin-M vs USDT-M funding rate divergence monitor (smart-money hedging signal)
+    cur_fr_pct = round(float(fr_data["fundingRate"]) * 100.0, 4)
+    coin_m_funding_pct: float | None = None
+    usdt_funding_pct: float | None = None
+    coin_m_signal: dict[str, str] = {"code": "normal", "label": "正常"}
+    if not is_tradfi:
+        try:
+            coin_m_inst = f"{coin}-USD-SWAP"
+            usdt_inst = f"{coin}-USDT-SWAP"
+            if inst_id == coin_m_inst:
+                coin_m_funding_pct = cur_fr_pct
+                u_fr = fetch_okx(f"/api/v5/public/funding-rate?instId={usdt_inst}", ttl=120.0)["data"][0]
+                usdt_funding_pct = round(float(u_fr["fundingRate"]) * 100.0, 4)
+            else:
+                usdt_funding_pct = cur_fr_pct
+                c_fr = fetch_okx(f"/api/v5/public/funding-rate?instId={coin_m_inst}", ttl=120.0)["data"][0]
+                coin_m_funding_pct = round(float(c_fr["fundingRate"]) * 100.0, 4)
+            if coin_m_funding_pct is not None and usdt_funding_pct is not None:
+                if coin_m_funding_pct < 0 and (usdt_funding_pct >= 0 or coin_m_funding_pct < usdt_funding_pct - 0.003):
+                    coin_m_signal = {"code": "hedge_warn", "label": "⚠️ 币本位负费率·主力疑套保"}
+                elif coin_m_funding_pct <= -0.005 and usdt_funding_pct <= -0.005:
+                    coin_m_signal = {"code": "squeeze", "label": "🔥 双负费率·空头拥挤防轧空"}
+                elif coin_m_funding_pct < 0:
+                    coin_m_signal = {"code": "neg", "label": "⚠️ 币本位费率转负"}
+        except Exception:
+            pass
+
     return {
         "updated_at": dt.datetime.now().strftime("%H:%M:%S"),
         "instId": inst_id,
@@ -655,7 +682,10 @@ def build_snapshot(inst_id: str, bar: str) -> dict[str, Any]:
             "high24h": float(tk["high24h"]),
             "low24h": float(tk["low24h"]),
             "volCcy24h": round(float(tk["volCcy24h"]), 0),
-            "funding_pct": round(float(fr_data["fundingRate"]) * 100.0, 4),
+            "funding_pct": cur_fr_pct,
+            "coin_m_funding_pct": coin_m_funding_pct,
+            "usdt_funding_pct": usdt_funding_pct,
+            "coin_m_signal": coin_m_signal,
             "oi_ccy": round(float(oi_data["oiCcy"]), 0),
         },
         "rhythm": {

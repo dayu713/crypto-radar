@@ -377,6 +377,7 @@
       <span>24H高 <b id="hi24">--</b></span>
       <span>24H低 <b id="lo24">--</b></span>
       <span>资金费率 <b id="funding">--</b></span>
+      <span id="coinMWrap" title="币本位(USD-SWAP)费率抢先转负常代表大户/矿工高位套保开空，须警惕回调">币本位费率 <b id="coinMFunding">--</b> <span class="tag" id="coinMBadge" style="display:none;margin-left:2px;"></span></span>
       <span>持仓量OI <b id="oi">--</b></span>
       <span>更新 <b id="updAt">--</b></span>
       <button id="btnRefresh">立即刷新</button>
@@ -591,6 +592,27 @@ function renderAll(d) {
   $("hi24").textContent = fmtPx(tk.high24h);
   $("lo24").textContent = fmtPx(tk.low24h);
   $("funding").textContent = (tk.funding_pct >= 0 ? "+" : "") + tk.funding_pct.toFixed(4) + "%";
+  const cmEl = $("coinMFunding");
+  const cmBadge = $("coinMBadge");
+  if (cmEl && tk.coin_m_funding_pct !== null && tk.coin_m_funding_pct !== undefined) {
+    const cmv = Number(tk.coin_m_funding_pct);
+    cmEl.textContent = (cmv >= 0 ? "+" : "") + cmv.toFixed(4) + "%";
+    cmEl.style.color = cmv < 0 ? "var(--red)" : "var(--green)";
+    const sig = tk.coin_m_signal || { code: "normal", label: "" };
+    if (cmBadge && sig.code && sig.code !== "normal") {
+      cmBadge.style.display = "inline-block";
+      cmBadge.textContent = sig.label;
+      if (sig.code === "squeeze") {
+        cmBadge.style.color = "var(--green)";
+        cmBadge.style.background = "var(--green-soft)";
+      } else {
+        cmBadge.style.color = "#ff6b72";
+        cmBadge.style.background = "rgba(234,57,67,0.22)";
+      }
+    } else if (cmBadge) {
+      cmBadge.style.display = "none";
+    }
+  }
   $("oi").textContent = Number(tk.oi_ccy).toLocaleString("en-US");
   $("updAt").textContent = d.updated_at;
   $("chartTitle").textContent = `(${d.bar} · 虚线为多周期关键支撑/阻力)`;
