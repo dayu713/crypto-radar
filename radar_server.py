@@ -522,8 +522,8 @@ def build_snapshot(inst_id: str, bar: str) -> dict[str, Any]:
     bars_5m = chart_bars[-10:] if bar == "5m" else parse_candles(
         fetch_okx(f"/api/v5/market/candles?instId={inst_id}&bar=5m&limit=10", ttl=8.0)["data"]
     )
-    bars_15m = chart_bars[-10:] if bar == "15m" else parse_candles(
-        fetch_okx(f"/api/v5/market/candles?instId={inst_id}&bar=15m&limit=10", ttl=12.0)["data"]
+    bars_15m = chart_bars[-45:] if bar == "15m" else parse_candles(
+        fetch_okx(f"/api/v5/market/candles?instId={inst_id}&bar=15m&limit=45", ttl=12.0)["data"]
     )
     near_res = resistances[0] if resistances else None
     near_sup = supports[0] if supports else None
@@ -670,12 +670,83 @@ def build_snapshot(inst_id: str, bar: str) -> dict[str, Any]:
         except Exception:
             pass
 
+    # Quant 1.3 Live State Machine (only trade long grid above BOTH 1H EMA20 & 1H EMA50;
+    # trigger 100% U-short full hedge on 15m bearish MSS or 3x5m close below 1H EMA20 or -1.2% hard SL)
+    closed_5m = bars_5m[:-1] if len(bars_5m) >= 4 else bars_5m
+    last3_5m = closed_5m[-3:] if len(closed_5m) >= 3 else closed_5m
+    below_e20_cnt = 0
+    for b5 in reversed(last3_5m):
+        if b5["c"] < e20_1h:
+            below_e20_cnt += 1
+        else:
+            break
+    above_both_cnt = 0
+    for b5 in reversed(last3_5m):
+        if b5["c"] > e20_1h and b5["c"] > e50_1h:
+            above_both_cnt += 1
+        else:
+            break
+    below_e20_3x5m = len(last3_5m) >= 3 and below_e20_cnt >= 3
+    above_both_3x5m = len(last3_5m) >= 3 and above_both_cnt >= 3
+    hard_sl_hit = last_px <= e20_1h * 0.988
+    struct_15m = find_structure_pivots(bars_15m, left=3, right=3) if len(bars_15m) >= 20 else {"mss": None}
+    mss_15m = struct_15m.get("mss")
+    bear_mss_15m = bool(mss_15m and mss_15m.get("direction") == "bear" and int(mss_15m.get("bars_ago", 99)) <= 3)
+
+    hedge_reasons: list[str] = []
+    if bear_mss_15m and mss_15m:
+        hedge_reasons.append(f"15m看跌MSS({int(mss_15m['bars_ago'])}根前)")
+    if below_e20_3x5m:
+        hedge_reasons.append("跌破1H EMA20·5m×3确认")
+    if hard_sl_hit:
+        hedge_reasons.append("触发EMA20-1.2%硬熔断")
+
+    if hedge_reasons:
+        q13_code = "hedge"
+        q13_label = "🔴 量化1.3: 触发全对冲"
+        q13_reason = " + ".join(hedge_reasons)
+        q13_action = "立刻停开多网并平掉网格加仓，U空拉满100%完全对冲躺平"
+    elif last_px > e20_1h and last_px > e50_1h:
+        q13_code = "active"
+        over_ext = last_px > e20_1h * 1.015
+        q13_label = "🟢 量化1.3: 开大仓多网" + ("(高位停追)" if over_ext else "")
+        q13_reason = "5m×3站稳1H EMA20/50上方" if above_both_3x5m else f"位于1H EMA20/50上方(5m站稳{above_both_cnt}/3)"
+        q13_action = (
+            "高于EMA20+1.5%暂不追高，等回踩接货；U空75%"
+            if over_ext
+            else "开启每200点滚动多网(硬顶50~75%底仓)，U空75%"
+        )
+    else:
+        q13_code = "wait"
+        q13_label = f"🟡 量化1.3: 观望等待(破位{below_e20_cnt}/3)" if last_px < e20_1h else "🟡 量化1.3: 观望等待"
+        q13_reason = (
+            f"刚跌破1H EMA20(5m收破{below_e20_cnt}/3)，满3根触发全对冲"
+            if last_px < e20_1h
+            else "未同时站上1H EMA20/50，不开大仓多网"
+        )
+        q13_action = "不开大仓多网，维持100%对冲观望，等5m×3站稳双均线再开"
+
+    quant_13 = {
+        "code": q13_code,
+        "label": q13_label,
+        "reason": q13_reason,
+        "action": q13_action,
+        "e20_1h": round(e20_1h, 2 if last_px >= 100 else 4),
+        "e50_1h": round(e50_1h, 2 if last_px >= 100 else 4),
+        "below_e20_cnt": below_e20_cnt,
+        "above_both_cnt": above_both_cnt,
+        "above_both_3x5m": above_both_3x5m,
+        "below_e20_3x5m": below_e20_3x5m,
+        "bear_mss_15m": bear_mss_15m,
+    }
+
     return {
         "updated_at": dt.datetime.now().strftime("%H:%M:%S"),
         "instId": inst_id,
         "bar": bar,
         "profile": profile,
         "scale_plan": scale_plan,
+        "quant_13": quant_13,
         "ticker": {
             "last": last_px,
             "chg24_pct": round(chg24, 2),
@@ -1082,6 +1153,7 @@ def start_btc_bark_monitor(config_path: Path = BARK_CONFIG_PATH) -> None:
     sent_mss_keys: set[tuple[str, str, int]] = set()
     zone_last_sent: dict[tuple[str, int], float] = {}
     level_state: dict[str, Any] = {}
+    q13_state: dict[str, Any] = {"last_code": None, "last_sent": 0.0}
 
     def _loop() -> None:
         print(
@@ -1117,6 +1189,38 @@ def start_btc_bark_monitor(config_path: Path = BARK_CONFIG_PATH) -> None:
                 ):
                     if send_bark(bark_key, title, body, group=group, ttl=ttl):
                         print(f"[Bark] Sent: {title} | {body}", flush=True)
+
+                # A3) Quant 1.3 state-transition Bark alerts (hedge trigger / unlock active)
+                q13 = snap.get("quant_13") or {}
+                q_code = q13.get("code")
+                if q_code:
+                    prev_code = q13_state["last_code"]
+                    if prev_code is None:
+                        q13_state["last_code"] = q_code
+                    elif q_code != prev_code and (now - float(q13_state["last_sent"])) >= 600.0:
+                        px_now = float((snap.get("ticker") or {}).get("last") or 0.0)
+                        if q_code == "hedge":
+                            q_title = "🔴 BTC 量化1.3 触发全对冲!"
+                            q_body = (
+                                f"现价 {px_now:.1f} | {q13.get('reason', '')} | "
+                                f"{q13.get('action', '')} (1H EMA20={q13.get('e20_1h')}, EMA50={q13.get('e50_1h')})"
+                            )
+                            if send_bark(bark_key, q_title, q_body, group=group, ttl=ttl):
+                                q13_state["last_code"] = q_code
+                                q13_state["last_sent"] = now
+                                print(f"[Bark] Sent: {q_title} | {q_body}", flush=True)
+                        elif q_code == "active" and q13.get("above_both_3x5m"):
+                            q_title = "🟢 BTC 量化1.3 解锁开大仓多网"
+                            q_body = (
+                                f"现价 {px_now:.1f} | {q13.get('reason', '')} | "
+                                f"{q13.get('action', '')} (1H EMA20={q13.get('e20_1h')}, EMA50={q13.get('e50_1h')})"
+                            )
+                            if send_bark(bark_key, q_title, q_body, group=group, ttl=ttl):
+                                q13_state["last_code"] = q_code
+                                q13_state["last_sent"] = now
+                                print(f"[Bark] Sent: {q_title} | {q_body}", flush=True)
+                        else:
+                            q13_state["last_code"] = q_code
 
                 # B) Confirmed 3*5min clean separation alert
                 signals = detect_fresh_3x5m_signals(snap, bars_5m, min_weight=min_weight)

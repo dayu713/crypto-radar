@@ -389,7 +389,7 @@
     <div class="left-col">
       <div class="card">
         <div class="card-hd">
-          <span>实时 K 线 + 动态支撑阻力位 <span class="sub" id="chartTitle">(15m · 虚线为多周期关键位)</span> <span class="tag" id="structBadge" style="margin-left:4px;">--</span></span>
+          <span>实时 K 线 + 动态支撑阻力位 <span class="sub" id="chartTitle">(15m · 虚线为多周期关键位)</span> <span class="tag" id="structBadge" style="margin-left:4px;">--</span> <span class="tag" id="q13Badge" style="margin-left:4px;cursor:help;" title="量化1.3状态灯：仅在1H EMA20+50上方开大仓多网；15m看跌MSS或跌破EMA20 5m×3触发100% U空全对冲">--</span></span>
           <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
             <div class="sr-filter" id="structFilter">
               <button data-st="1" class="active">结构 HH/HL</button>
@@ -624,6 +624,22 @@ function renderAll(d) {
     const tone = mssRecent ? mss.direction : d.structure.code;
     sb.style.color = tone === "bull" ? "var(--green)" : tone === "bear" ? "var(--red)" : "var(--amber)";
     sb.style.background = tone === "bull" ? "var(--green-soft)" : tone === "bear" ? "var(--red-soft)" : "rgba(245,185,66,0.16)";
+  }
+  const q13El = $("q13Badge");
+  if (q13El && d.quant_13) {
+    const q = d.quant_13;
+    q13El.textContent = q.label;
+    q13El.title = `${q.reason} ｜ ${q.action} (1H EMA20=${q.e20_1h}, EMA50=${q.e50_1h})`;
+    if (q.code === "active") {
+      q13El.style.color = "var(--green)";
+      q13El.style.background = "var(--green-soft)";
+    } else if (q.code === "hedge") {
+      q13El.style.color = "#ff6b72";
+      q13El.style.background = "rgba(234,57,67,0.22)";
+    } else {
+      q13El.style.color = "var(--amber)";
+      q13El.style.background = "rgba(245,185,66,0.16)";
+    }
   }
 
   // Rhythm
